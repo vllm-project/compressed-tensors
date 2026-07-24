@@ -9,12 +9,12 @@ from compressed_tensors.base import QUANTIZATION_CONFIG_NAME
 from compressed_tensors.utils.safetensors_load import (
     _fetch_and_save_prefix_tensors,
     find_config_path,
-    get_weight_mappings,
-    update_safetensors_index,
+    load_safetensor_index_data,
 )
 from loguru import logger
 from safetensors import safe_open
 from safetensors.torch import save_file
+from transformers.utils import SAFE_WEIGHTS_INDEX_NAME
 
 
 __all__ = ["save_mtp_tensors_to_checkpoint"]
@@ -75,27 +75,39 @@ def save_mtp_tensors_to_checkpoint(
             logger.warning("No MTP weights were explicitly selected")
         return
 
-    # Build weight_map from existing index or single-shard file, then add MTP entries.
-    # update_safetensors_index will create the index file if it doesn't exist yet.
-    weight_map = {
-        k: os.path.basename(v) for k, v in get_weight_mappings(dest_dir).items()
-    }
+    # update/ create safetensors index
+    safetensor_index = load_safetensor_index_data(dest_dir)
+    weight_map = safetensor_index["weight_map"]
+
     # Loaders prefer model.safetensors over an index when both exist.
     backbone = os.path.join(dest_dir, "model.safetensors")
     if os.path.exists(backbone):
         os.replace(backbone, os.path.join(dest_dir, "model_backbone.safetensors"))
-        weight_map = {
+        weight_map = safetensor_index["weight_map"] = {
             name: (
                 "model_backbone.safetensors" if shard == "model.safetensors" else shard
             )
             for name, shard in weight_map.items()
         }
 
+    # only update metadata for tensors that are newly added to the weight map
+    # so that repeated calls do not double count
+    new_tensors = [key for key in mtp_tensors if key not in weight_map]
     weight_map.update({key: shard_name for key in mtp_tensors})
-    total_size = sum(
-        os.path.getsize(os.path.join(dest_dir, s)) for s in set(weight_map.values())
-    )
-    update_safetensors_index(dest_dir, total_size, weight_map)
+
+    if (metadata := safetensor_index.get("metadata", None)) is not None:
+        if "total_parameters" in safetensor_index["metadata"]:
+            metadata["total_parameters"] += sum(
+                mtp_tensors[key].numel() for key in new_tensors
+            )
+
+        if "total_size" in safetensor_index["metadata"]:
+            metadata["total_size"] += sum(
+                mtp_tensors[key].nbytes for key in new_tensors
+            )
+
+    with open(os.path.join(dest_dir, SAFE_WEIGHTS_INDEX_NAME), "w") as file:
+        json.dump(safetensor_index, file, indent=2, sort_keys=True)
 
     # Update quantization_config.ignore in config.json so inference engines
     # know not to apply quantization to MTP layers
