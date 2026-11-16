@@ -15,7 +15,11 @@ from compressed_tensors.entrypoints.convert import (
 # compressed-tensors format. The converted checkpoint is saved in the same
 # folder as the HuggingFace hub cache.
 MODEL_ID = "deepseek-ai/DeepSeek-V4.1-Flash-1017"
-SAVE_DIR = MODEL_ID.rstrip("/").split("/")[-1] + "-CT"
+
+# save the converted checkpoint in the same folder as the HuggingFace hub
+# cache, where the source model is downloaded
+CACHE_DIR = os.environ.get("HF_HUB_CACHE", os.path.expanduser("~/.cache/huggingface"))
+SAVE_DIR = os.path.join(CACHE_DIR, MODEL_ID.rstrip("/").split("/")[-1] + "-CT")
 
 # Convert DeepSeek-V4.1-Flash-1017 into compressed-tensors format. The
 # converter reads weight_block_size and modules_to_not_convert from the model
