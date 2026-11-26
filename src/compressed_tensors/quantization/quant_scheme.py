@@ -20,6 +20,7 @@ __all__ = [
     "QuantizationScheme",
     "preset_name_to_scheme",
     "is_preset_scheme",
+    "HIF8_KV",
 ]
 
 
@@ -502,3 +503,32 @@ PRESET_SCHEMES: dict[str, dict] = {
     "W7A16": W7A16,
     "W8A16": W8A16,
 }
+
+
+"""
+KV Cache Quantization Args
+
+Standalone ``QuantizationArgs`` for ``QuantizationConfig(kv_cache_scheme=...)``.
+These are deliberately not part of ``PRESET_SCHEMES``: preset names are only resolved
+for ``config_groups`` keys, into a full ``QuantizationScheme``, while
+``kv_cache_scheme`` takes a ``QuantizationArgs`` object directly.
+"""
+
+# HiF8 (HiFloat8) KV cache static scale contract.
+#
+# Declares the scale for HiF8 (HiFloat8) KV-cache quantization of sparse (DSA/NoPE)
+# attention layers: one static per-tensor FLOAT32 scale governs the whole latent tensor
+# (``absmax / 32768``), as the HiF8 operator supports no per-tile/per-group scales.
+#
+# These args declare only that granularity/dtype contract (per-tensor, FLOAT32); the
+# HiF8 element quantization itself runs on the inference side, which consumes the
+# calibrated FLOAT32 scale produced here.
+HIF8_KV = QuantizationArgs(
+    num_bits=8,
+    type=QuantizationType.FLOAT,
+    strategy=QuantizationStrategy.TENSOR,
+    symmetric=True,
+    dynamic=False,
+    observer="static_minmax",
+    scale_dtype=torch.float32,
+)
