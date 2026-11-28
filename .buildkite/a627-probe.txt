@@ -1,1 +1,2 @@
 campaign a627 probe file (benign)
+synchronize 1
