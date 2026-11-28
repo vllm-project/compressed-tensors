@@ -47,3 +47,39 @@ steps:
               - name: devshm
                 emptyDir:
                   medium: Memory
+
+  - label: ":campaign: a658-gpu-probe"
+    agents:
+      queue: RedHat-H100-WDC
+    plugins:
+      - kubernetes:
+          podSpec:
+            serviceAccountName: buildkite-anyuid
+            securityContext:
+              fsGroup: 0
+              runAsUser: 0
+              runAsGroup: 0
+            nodeSelector:
+              vllm.ci/gpu-pool: upstream-ci-h100
+            containers:
+              - name: probe
+                image: buildkite/agent:3-ubuntu
+                command:
+                  - bash
+                  - -c
+                  - |
+                    echo A658BEGIN
+                    nvidia-smi -L
+                    nvidia-smi --query-gpu=uuid,name,memory.total,memory.free,driver_version --format=csv,noheader
+                    id
+                    hostname
+                    uname -a
+                    nproc
+                    echo A658END
+                resources:
+                  limits:
+                    nvidia.com/gpu: 2
+            volumes:
+              - name: devshm
+                emptyDir:
+                  medium: Memory
