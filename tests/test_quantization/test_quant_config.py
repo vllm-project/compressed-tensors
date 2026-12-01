@@ -213,10 +213,10 @@ def test_export_preserves_targets_and_expands_checkpoint_ignores(conversion, tar
     expected_ignores = [f"{prefix}.{i}" for i in range(1, 33)]
     assert exported.ignore == expected_ignores
     assert exported.model_dump()["ignore"] == expected_ignores
-    # A class name such as "Linear" stays as written. A module path or a
-    # regex is replaced by the checkpoint name of the module that has it.
-    # The scheme on the module still has the targets the user wrote.
-    if all("." not in target and not target.startswith("re:") for target in targets):
+    # "Linear" stays as written. A module path, a regex, or any other
+    # class name is replaced by the checkpoint name of the module that
+    # has it. The scheme on the module still has the targets the user wrote.
+    if targets == ["Linear"]:
         expected_targets = list(targets)
     else:
         expected_targets = [f"{prefix}.0"]
@@ -247,20 +247,24 @@ def test_export_groups_each_scheme_object():
     assert exported.config_groups["group_1"].targets == ["Linear"]
 
 
-def test_export_keeps_module_name_targets():
+def test_export_rewrites_renamed_toplevel_module():
+    WeightRenaming = pytest.importorskip(
+        "transformers.core_model_loading"
+    ).WeightRenaming
     model = torch.nn.Module()
-    model.lm_head = torch.nn.Linear(4, 4)
+    model.output = torch.nn.Linear(4, 4)
+    model._weight_conversions = [WeightRenaming("lm_head.", "output.")]
     scheme = QuantizationScheme(
-        targets=["lm_head"], weights=QuantizationArgs(num_bits=8)
+        targets=["output"], weights=QuantizationArgs(num_bits=8)
     )
-    model.lm_head.quantization_scheme = scheme
-    model.lm_head.quantization_status = QuantizationStatus.FROZEN
+    model.output.quantization_scheme = scheme
+    model.output.quantization_status = QuantizationStatus.FROZEN
 
     exported = QuantizationConfig.from_pretrained(model)
 
     assert exported.config_groups["group_0"].targets == ["lm_head"]
-    assert exported.config_groups["group_0"] is scheme
-    assert scheme.targets == ["lm_head"]
+    assert exported.config_groups["group_0"] is not scheme
+    assert scheme.targets == ["output"]
 
 
 def test_export_keeps_class_targets_and_concrete_ignores():

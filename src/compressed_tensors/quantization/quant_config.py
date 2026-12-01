@@ -105,19 +105,15 @@ class _SchemeKey:
         return isinstance(other, _SchemeKey) and self.scheme is other.scheme
 
 
-def _targets_stay_as_written(targets: list[str]) -> bool:
-    """True when every target is a class name or a module name.
+def _targets_are_linear(targets: list[str]) -> bool:
+    """True when every target is the ``Linear`` class name.
 
-    ``Linear`` and ``lm_head`` have no ``.`` and are not ``re:`` patterns.
-    Both are already the string that should be saved. ``lm_head`` is the
-    fully qualified name of a top-level module, and ``match_name`` matches
-    it exactly. Folding the matched modules into a regex only makes the
-    saved config longer. A dotted name or a regex is rewritten.
+    ``Linear`` stays as written. vLLM matches it on ``LinearBase``. A
+    module name with no ``.`` can still be renamed, so ``output`` is
+    folded to its checkpoint name. Other class names are folded too:
+    vLLM often uses a different class for them.
     """
-    return bool(targets) and all(
-        target and "." not in target and not target.startswith("re:")
-        for target in targets
-    )
+    return bool(targets) and all(target == "Linear" for target in targets)
 
 
 class QuantizationStatus(str, Enum):
@@ -329,17 +325,17 @@ class QuantizationConfig(BaseModel):
         # "re:" entries unchanged. Ignore regexes wait until that vLLM is
         # the one in use.
 
-        # Class names and module names such as "Linear" and "lm_head" stay
-        # as written. Replacing them lists every module and the config gets
-        # longer for no benefit. Dotted names and regexes are checkpoint
-        # names, then folded. The module keeps its own scheme. A copied
-        # scheme with a checkpoint regex in its place leaves qparams behind
-        # after decompression.
+        # "Linear" stays as written. vLLM matches that class on LinearBase.
+        # A top-level module name is still a checkpoint name: "output" with
+        # a rename from "lm_head." is saved as "lm_head". Other class names
+        # are folded too, because vLLM often uses a different class. The
+        # module keeps its own scheme. A copied scheme with a checkpoint
+        # regex in its place leaves qparams behind after decompression.
         config_groups = {}
         for idx, (key, module_names) in enumerate(grouped.items()):
             scheme = key.scheme
             group_name = "group_" + str(idx)
-            if _targets_stay_as_written(scheme.targets):
+            if _targets_are_linear(scheme.targets):
                 config_groups[group_name] = scheme
                 continue
             checkpoint_names = _map_to_checkpoint_names(model, module_names)
