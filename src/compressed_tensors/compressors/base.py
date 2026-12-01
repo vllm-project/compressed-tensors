@@ -161,14 +161,17 @@ class BaseCompressor(RegistryMixin, ABC):
 
         replace_direct_state_dict(module, decompressed_state_dict)
 
+        # The recorded dtype only lives between compress and decompress, whatever
+        # `leave_decompressed` is
+        if hasattr(module, "quantization_dense_dtype"):
+            delattr(module, "quantization_dense_dtype")
+
         if leave_decompressed:
             module.quantization_status = QuantizationStatus.DECOMPRESSED
         else:
             QuantizationMetadata.clear_quantization(module)
             if hasattr(module, "quantization_status"):
                 delattr(module, "quantization_status")
-            if hasattr(module, "quantization_dense_dtype"):
-                delattr(module, "quantization_dense_dtype")
 
     @classmethod
     def can_compress(cls, module_type: type, scheme: QuantizationScheme) -> bool:

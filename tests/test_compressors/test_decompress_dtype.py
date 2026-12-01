@@ -33,6 +33,7 @@ def test_decompress_restores_dense_dtype(scheme_name, dtype):
     decompress_module(module)
 
     assert module.weight.dtype == dtype
+    assert not hasattr(module, "quantization_dense_dtype")
     output = module(torch.randn(2, 256, dtype=dtype))
     assert output.dtype == dtype
 
