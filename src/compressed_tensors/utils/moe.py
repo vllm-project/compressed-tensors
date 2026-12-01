@@ -121,15 +121,26 @@ def renumber_expert_name(name: str, old_idx: int, new_idx: int) -> str:
 def build_expert_to_router_map(
     expert_names: list[str], router_names: list[str]
 ) -> dict[str, str]:
+    if not expert_names:
+        return {}
+    if len(router_names) == 1:
+        return dict.fromkeys(expert_names, router_names[0])
+
+    # Index complete dot-separated prefixes once, instead of comparing every
+    # expert with every router. Keep the first router for ties, including the
+    # empty prefix used when an expert shares no segments with any router.
+    router_by_prefix: dict[tuple[str, ...], str] = {}
+    for router_name in router_names:
+        parts = tuple(router_name.split("."))
+        for end in range(len(parts) + 1):
+            router_by_prefix.setdefault(parts[:end], router_name)
+
     mapping: dict[str, str] = {}
     for expert_name in expert_names:
-        best_router = None
-        best_len = -1
-        for router_name in router_names:
-            plen = common_prefix_len(expert_name, router_name)
-            if plen > best_len:
-                best_len = plen
-                best_router = router_name
+        prefix = tuple(expert_name.split("."))
+        while prefix and prefix not in router_by_prefix:
+            prefix = prefix[:-1]
+        best_router = router_by_prefix.get(prefix)
         if best_router is None:
             raise ValueError(
                 f"Could not associate expert tensor {expert_name} with any "
