@@ -58,35 +58,6 @@ def _map_to_checkpoint_names(model: Module, ignore_list: list[str]) -> list[str]
     return result
 
 
-def copy_formats_after_compression(config: "QuantizationConfig", model: Module) -> None:
-    """Write each module's compression format onto the saved scheme.
-
-    ``compress_module`` sets ``format`` on the scheme object stored on the
-    module. ``["Linear"]`` is saved as that same object, so the format is
-    already in the config. A module path or a regex is saved as a copy made
-    before compression, because the module keeps the targets the user wrote.
-    That copy's ``format`` is still unset. This copies the format
-    compression already chose. It does not choose a new one.
-    """
-    from compressed_tensors.utils.match import match_name
-
-    for name, module in model.named_modules():
-        live = getattr(module, "quantization_scheme", None)
-        if not name or live is None or getattr(live, "format", None) is None:
-            continue
-        checkpoint_names = _map_to_checkpoint_names(model, [name])
-        checkpoint_name = checkpoint_names[0] if checkpoint_names else name
-        for group in config.config_groups.values():
-            if group is live:
-                break
-            if any(
-                match_name(checkpoint_name, target) or match_name(name, target)
-                for target in group.targets
-            ):
-                group.format = live.format
-                break
-
-
 class _SchemeKey:
     """Dict key for one scheme object.
 
@@ -256,6 +227,9 @@ class QuantizationConfig(BaseModel):
         :param model: model to calculate quantization scheme of
         :return: filled out QuantizationScheme for the input model
         """
+        from compressed_tensors.compressors.format import (  # circ dep
+            infer_module_format,
+        )
         from compressed_tensors.modeling import IMPL_ATTR
         from compressed_tensors.quantization.lifecycle.initialize import (
             is_cached_attention_module,
@@ -339,8 +313,18 @@ class QuantizationConfig(BaseModel):
                 config_groups[group_name] = scheme
                 continue
             checkpoint_names = _map_to_checkpoint_names(model, module_names)
+            # a scheme that skipped initialize is resolved here so the
+            # group is never saved without a format; the scheme on the
+            # module is left untouched
+            group_format = scheme.format
+            if group_format is None and module_names:
+                first_module = model.get_submodule(module_names[0])
+                group_format = infer_module_format(type(first_module), scheme)
             config_groups[group_name] = scheme.model_copy(
-                update={"targets": consolidate_module_names(checkpoint_names)}
+                update={
+                    "targets": consolidate_module_names(checkpoint_names),
+                    "format": group_format,
+                }
             )
 
         # infer format

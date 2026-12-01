@@ -77,6 +77,14 @@ def initialize_module_for_quantization(
     if scheme is None:
         return
 
+    # infer the format when the scheme is applied; an existing format is respected
+    if scheme.format is None:
+        from compressed_tensors.compressors.format import (  # circ dep
+            infer_module_format,
+        )
+
+        scheme.format = infer_module_format(type(module), scheme)
+
     QuantizationMetadata.clear_all_qparams(module)
 
     if is_cached_attention_module(module):
