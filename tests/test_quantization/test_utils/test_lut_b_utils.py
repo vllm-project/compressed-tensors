@@ -113,7 +113,11 @@ def test_lut_b_weighted_dp_reduces_importance_weighted_error():
     assert weighted_error < base_error
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.skipif(
+    not torch.accelerator.is_available()
+    or torch.accelerator.current_accelerator().type != "cuda",
+    reason="requires CUDA",
+)
 @pytest.mark.parametrize("weighted", [False, True])
 def test_lut_b_dp_triton_endpoint_matches_eager(weighted):
     torch.manual_seed(17)
