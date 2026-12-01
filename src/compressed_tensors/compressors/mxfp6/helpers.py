@@ -7,6 +7,8 @@ and four consecutive codes are packed little-endian into three bytes.
 """
 
 import torch
+from compressed_tensors.utils.impl_backend import ImplBackend
+from compressed_tensors.utils.triton import tl, triton, triton_req
 
 
 __all__ = ["pack_fp6_to_uint8", "unpack_fp6_from_uint8"]
@@ -19,6 +21,53 @@ kE2M3ToFloat = torch.tensor(
 )
 
 
+@triton.jit
+def _pack_fp6_kernel(x_ptr, packed_ptr, numel, BLOCK_SIZE: tl.constexpr):
+    offsets = tl.program_id(0).to(tl.int64) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    x = tl.load(x_ptr + offsets, offsets < numel, other=0.0).to(tl.float32)
+    magnitude = tl.abs(x)
+
+    # Valid E2M3 values are exact in float32. For normal values, keep the
+    # exponent and three mantissa bits and change the bias from 127 to 1.
+    # Subnormals are multiples of 1/8. Read the sign bit to preserve -0.0.
+    codes = tl.where(
+        magnitude < 1.0,
+        (magnitude * 8).to(tl.int32),
+        (magnitude.to(tl.int32, bitcast=True) >> 20) - (126 << 3),
+    )
+    codes |= (x.to(tl.int32, bitcast=True) >> 26) & 0x20
+
+    shifts = tl.arange(0, 4)
+    codes = codes.reshape((BLOCK_SIZE // 4, 4))
+    # The four codes occupy disjoint bits, so summation is equivalent to OR.
+    word = tl.sum(codes << (6 * shifts[None, :]), axis=1)
+    groups = tl.program_id(0).to(tl.int64) * (BLOCK_SIZE // 4) + tl.arange(
+        0, BLOCK_SIZE // 4
+    )
+    byte_offsets = groups[:, None] * 3 + shifts[None, :]
+    tl.store(
+        packed_ptr + byte_offsets,
+        (word[:, None] >> (8 * shifts[None, :])) & 0xFF,
+        (groups[:, None] < numel // 4) & (shifts[None, :] < 3),
+    )
+
+
+@ImplBackend.register("pack_fp6_to_uint8", lambda x: triton_req(x), 0)
+def pack_fp6_to_uint8_triton(x: torch.Tensor) -> torch.Tensor:
+    m, n = x.shape
+    if n % 4 != 0:
+        raise ValueError("tensor must have a multiple of 4 columns for fp6 packing")
+
+    packed = torch.empty((m, 3 * n // 4), dtype=torch.uint8, device=x.device)
+    if x.numel():
+        block_size = 1024
+        _pack_fp6_kernel[(triton.cdiv(x.numel(), block_size),)](
+            x.contiguous(), packed, x.numel(), block_size
+        )
+    return packed
+
+
+@ImplBackend.entrypoint("pack_fp6_to_uint8")
 def pack_fp6_to_uint8(x: torch.Tensor) -> torch.Tensor:
     """
     Packs a [m, n] tensor of E2M3 values into a [m, 3 * n // 4] uint8 tensor.
