@@ -35,8 +35,14 @@ def test_cast_to_fp4_cpu_gpu_match(dtype, log_elements):
         assert torch.equal(result_cpu, result_gpu)
 
 
-@requires_gpu
-def test_cast_to_fp4_boundary_values():
+@pytest.mark.parametrize(
+    "device,backend",
+    [
+        ("cpu", "cast_to_fp4"),
+        pytest.param("cuda", "cast_to_fp4_triton", marks=requires_gpu(1)),
+    ],
+)
+def test_cast_to_fp4_boundary_values(device, backend):
     input_values = torch.tensor(
         [
             # Exact FP4 values
@@ -106,7 +112,7 @@ def test_cast_to_fp4_boundary_values():
             -5.001,
         ],
         dtype=torch.float32,
-        device="cuda",
+        device=device,
     )
 
     expected_output = torch.tensor(
@@ -179,10 +185,10 @@ def test_cast_to_fp4_boundary_values():
             -6.0,
         ],
         dtype=torch.float32,
-        device="cuda",
+        device=device,
     )
 
-    result = ImplBackend.call("cast_to_fp4_triton", input_values)
+    result = ImplBackend.call(backend, input_values)
     assert torch.equal(result, expected_output), (
         f"Mismatch at indices: "
         f"{(result != expected_output).nonzero(as_tuple=True)[0].tolist()}\n"
