@@ -430,6 +430,43 @@ class TestModelCompressorEdgeCases:
         assert "0.weight_packed" in state_dicts[LinearSubclass][0]
         assert "0.weight" in state_dicts[LinearSubclass][1]
 
+    def test_format_override_reaches_folded_groups(self):
+        """A quantization_format override must reach groups saved as copies.
+
+        Groups with folded targets are saved as copies of the module's
+        scheme, made before the override is applied to the module schemes.
+        The override is stamped on those copies when the model is
+        compressed, so the saved format matches the compressed weights.
+        """
+        model = nn.Sequential(nn.Linear(8, 8), nn.Linear(8, 8))
+        apply_quantization_config(
+            model,
+            QuantizationConfig(
+                config_groups={
+                    "group_0": QuantizationScheme(
+                        targets=["re:.*0$"],
+                        weights=QuantizationArgs(num_bits=8, type="float"),
+                        input_activations=QuantizationArgs(num_bits=8, type="float"),
+                    )
+                },
+                quantization_status=QuantizationStatus.FROZEN,
+            ),
+        )
+        assert model[0].quantization_scheme.format == "float-quantized"
+
+        compressor = ModelCompressor.from_pretrained_model(
+            model, quantization_format="naive-quantized"
+        )
+        group = next(iter(compressor.quantization_config.config_groups.values()))
+        assert group.targets == ["0"]
+        # infer_model_format writes the override onto the module schemes
+        assert model[0].quantization_scheme.format == "naive-quantized"
+
+        compressor.compress_model(model)
+        # the folded copy is stamped with the override at compress time
+        assert group.format == "naive-quantized"
+        assert compressor.quantization_config.format == "naive-quantized"
+
     def test_empty_model(self):
         """Test compression of a model with no quantized modules."""
         model = nn.Sequential()
