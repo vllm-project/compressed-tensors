@@ -198,8 +198,11 @@ class FP8BlockDequantizer(Converter):
         # Restore padded shape
         dequantized = dequantized_blocks.transpose(1, 2).reshape(padded_shape)
 
-        # Truncate to original dimensions if padding was applied
+        # Truncate to original dimensions if padding was applied. Truncating padded
+        # columns leaves a strided view, which safetensors cannot save
         if original_shape != padded_shape:
-            dequantized = dequantized[tuple([slice(v) for v in original_shape])]
+            dequantized = dequantized[
+                tuple([slice(v) for v in original_shape])
+            ].contiguous()
 
         return dequantized

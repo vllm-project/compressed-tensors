@@ -177,3 +177,37 @@ def test_block_quant_compression_padding(
         "weight"
     ].is_contiguous(), "Compressed weight should be contiguous"
     save_file(compressed, str(tmp_path / "compressed.safetensors"))
+
+
+@pytest.mark.parametrize(
+    "rows,cols",
+    [(256, 256), (300, 256), (256, 300), (300, 400), (256, 2112)],
+)
+def test_block_quant_decompression_padding(rows, cols, tmp_path):
+    """
+    Decompressing a block-quantized weight whose dimensions are not divisible
+    by the block size returns a contiguous weight that safetensors can save
+    """
+    num_rb, num_cb = math.ceil(rows / 128), math.ceil(cols / 128)
+    scheme = QuantizationScheme(
+        targets=["Linear"],
+        weights=QuantizationArgs(
+            strategy=QuantizationStrategy.BLOCK,
+            type="float",
+            block_structure=[128, 128],
+        ),
+    )
+    compressed = FloatQuantizationCompressor.compress(
+        {
+            "weight": torch.rand((rows, cols), dtype=torch.bfloat16),
+            "weight_scale": torch.rand((num_rb, num_cb), dtype=torch.bfloat16) * 0.01
+            + 0.001,
+        },
+        scheme=scheme,
+    )
+
+    decompressed = FloatQuantizationCompressor.decompress(compressed, scheme=scheme)
+
+    assert decompressed["weight"].shape == (rows, cols)
+    assert decompressed["weight"].is_contiguous()
+    save_file(decompressed, str(tmp_path / "decompressed.safetensors"))
