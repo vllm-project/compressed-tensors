@@ -231,6 +231,25 @@ def test_set_forward_quantized_compressed_status(
     assert torch.allclose(output, expected_output)
 
 
+@pytest.mark.parametrize("quant_type", [QuantizationType.INT, QuantizationType.FLOAT])
+@pytest.mark.parametrize("shape", [(2, 2), (1, 2, 2), (1, 1, 2, 2)])
+def test_dynamic_token_quantization_is_independent_per_token(
+    create_quantization_scheme, quant_type, shape
+):
+    layer = Linear(2, 2, bias=False, device="cpu")
+    with torch.no_grad():
+        layer.weight.copy_(torch.eye(2))
+    args = QuantizationArgs(
+        num_bits=8, type=quant_type, strategy=QuantizationStrategy.TOKEN, dynamic=True
+    )
+    scheme = create_quantization_scheme(targets=["Linear"], input_activations=args)
+    initialize_module_for_quantization(layer, scheme)
+
+    tokens = torch.tensor([[0.125, 0.25], [512.0, 512.0]])
+    expected = torch.cat([layer(token) for token in tokens.split(1)]).reshape(shape)
+    torch.testing.assert_close(layer(tokens.reshape(shape)), expected)
+
+
 def test_set_forward_quantized_with_output_activations(
     mock_per_tensor_calibration, create_quantization_scheme
 ):
