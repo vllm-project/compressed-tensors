@@ -61,9 +61,11 @@ def pack_fp6_to_uint8_triton(x: torch.Tensor) -> torch.Tensor:
     packed = torch.empty((m, 3 * n // 4), dtype=torch.uint8, device=x.device)
     if x.numel():
         block_size = 1024
-        _pack_fp6_kernel[(triton.cdiv(x.numel(), block_size),)](
-            x.contiguous(), packed, x.numel(), block_size
-        )
+        # Triton launches on the current accelerator, which may differ from x.
+        with torch.accelerator.device_index(x.device.index):
+            _pack_fp6_kernel[(triton.cdiv(x.numel(), block_size),)](
+                x.contiguous(), packed, x.numel(), block_size
+            )
     return packed
 
 

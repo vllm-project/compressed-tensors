@@ -27,6 +27,23 @@ def test_pack_fp6_layout(device):
     assert pack_fp6_to_uint8(values).tolist() == [[0x48, 0xF8, 0x01]]
 
 
+@requires_gpu(2)
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_pack_fp6_on_non_current_device(dtype):
+    target = torch.device(torch.accelerator.current_accelerator().type, 1)
+    with torch.accelerator.device_index(0):
+        values = torch.tensor(
+            [[1.0, -0.125, 7.5, 0.0]],
+            dtype=dtype,
+            device=torch.device(target.type, 0),
+        )
+        pack_fp6_to_uint8(values)
+        packed = pack_fp6_to_uint8(values.to(target))
+        assert packed.device == target
+        assert packed.tolist() == [[0x48, 0xF8, 0x01]]
+        assert torch.accelerator.current_device_index() == 0
+
+
 @pytest.mark.parametrize(
     "dtype", [torch.float16, torch.bfloat16, torch.float32, torch.float64]
 )
