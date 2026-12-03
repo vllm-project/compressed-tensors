@@ -58,7 +58,6 @@ def is_lut_b_quantization(args: QuantizationArgs) -> bool:
             block_size % scale_size == 0
             for block_size, scale_size in zip(args.block_structure, scale_block)
         )
-        and (args.scale_fit_iterations is None or args.scale_fit_iterations >= 0)
     )
 
 
@@ -420,9 +419,17 @@ def _search_lut_b_scale_exponents(
     return best_exponents, best_errors.sum(dim=1)
 
 
-def _lut_b_scale_fit_iterations(args: QuantizationArgs) -> int:
-    if args.scale_fit_iterations is not None:
-        return args.scale_fit_iterations
+def _lut_b_scale_fit_iterations(
+    args: QuantizationArgs, scale_fit_iterations: int | None
+) -> int:
+    if scale_fit_iterations is not None:
+        if (
+            not isinstance(scale_fit_iterations, int)
+            or isinstance(scale_fit_iterations, bool)
+            or scale_fit_iterations < 0
+        ):
+            raise ValueError("scale_fit_iterations must be a non-negative integer")
+        return scale_fit_iterations
     _, _, _, _, scale_count, _ = _lut_b_scale_geometry(args)
     return int(scale_count > 1)
 
@@ -540,6 +547,7 @@ def quantize_lut_b(
     scales: torch.Tensor | None = None,
     *,
     importance: torch.Tensor | None = None,
+    scale_fit_iterations: int | None = None,
     max_tiles_per_chunk: int = LUT_B_MAX_TILES_PER_CHUNK,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Create packed LUT-B indices, E4M3 codebooks and E8M0 scales.
@@ -547,10 +555,12 @@ def quantize_lut_b(
     ``scale_block_structure`` defines the scale granularity inside each
     codebook tile. With one scale per tile, LUT-B fits one DP codebook at the
     usual amax scale. With multiple scales, the default is one provisional DP
-    fit, a per-scale exponent search over offsets ±2, and a final DP fit. Set
-    ``scale_fit_iterations`` to override that default. Zero performs one DP
-    fit without scale search; one performs the provisional fit, a ±2 search,
-    and a final fit. Further iterations perform another ±1 search and DP fit.
+    fit, a per-scale exponent search over offsets ±2, and a final DP fit.
+    ``scale_fit_iterations`` is an algorithm option rather than serialized
+    quantization metadata. When omitted, the default is zero for one scale per
+    tile and one for multiple scales. Zero performs one DP fit without scale
+    search; one performs the provisional fit, a ±2 search, and a final fit.
+    Further iterations perform another ±1 search and DP fit.
 
     Multiple scales are stored on a trailing, row-major scale-block axis; the
     single-scale layout keeps its existing shape.
@@ -562,6 +572,7 @@ def quantize_lut_b(
     packed_tile_bytes = block_n * block_k * args.num_bits // 8
     _, _, _, _, scale_count, _ = _lut_b_scale_geometry(args)
     scale_shape_tail = () if scale_count == 1 else (scale_count,)
+    fit_iterations = _lut_b_scale_fit_iterations(args, scale_fit_iterations)
 
     leading_shape, rows, columns = _validate_weight(weight, args)
     row_tiles = rows // block_n
@@ -633,7 +644,7 @@ def quantize_lut_b(
     flat_supplied_scales = (
         scales.reshape(-1, scale_count) if scales is not None else None
     )
-    fit_iterations = _lut_b_scale_fit_iterations(args) if scales is None else 0
+    fit_iterations = fit_iterations if scales is None else 0
     chunk_size = (
         min(max_tiles_per_chunk, 256) if fit_iterations else max_tiles_per_chunk
     )
@@ -792,10 +803,16 @@ def fake_quantize_lut_b(
     scales: torch.Tensor | None = None,
     *,
     importance: torch.Tensor | None = None,
+    scale_fit_iterations: int | None = None,
 ) -> torch.Tensor:
     """Quantize and dequantize a weight through the canonical LUT-B format."""
     packed, fitted_codebooks, fitted_scales = quantize_lut_b(
-        weight, args, codebooks, scales, importance=importance
+        weight,
+        args,
+        codebooks,
+        scales,
+        importance=importance,
+        scale_fit_iterations=scale_fit_iterations,
     )
     return dequantize_lut_b(
         packed, fitted_codebooks, args, fitted_scales, dtype=weight.dtype

@@ -197,10 +197,6 @@ class QuantizationArgs(BaseModel, use_enum_values=True):
         a list of two ints [rows, cols] like [128, 128].
     :param scale_block_structure: optional 2d scale block inside a codebook block.
         LUT-B defaults to one scale per codebook block when omitted.
-    :param scale_fit_iterations: optional LUT-B scale-coordinate update count. When
-        omitted, LUT-B chooses its default from the scale block geometry. Zero fits
-        once without searching scales; iteration one searches exponent offsets ±2,
-        and later iterations search ±1.
     :param dynamic: set True to perform dynamic quantization - values will not be
         calibrated during calibration phase, instead during inference new quantization
         ranges will be observed with every sample. Defaults to False for static
@@ -222,15 +218,6 @@ class QuantizationArgs(BaseModel, use_enum_values=True):
     scale_block_structure: list[int] | None = Field(
         default=None,
         description="LUT-B scale block [rows, cols] inside block_structure.",
-    )
-    scale_fit_iterations: int | None = Field(
-        default=None,
-        ge=0,
-        description=(
-            "LUT-B scale update count. Defaults to 0 for one scale per codebook "
-            "tile and 1 for multiple scales. The first update searches ±2 E8M0 "
-            "exponents; later updates search ±1."
-        ),
     )
     dynamic: DynamicType | bool = False
     actorder: ActivationOrdering | bool | None = None
@@ -267,7 +254,6 @@ class QuantizationArgs(BaseModel, use_enum_values=True):
             "actorder",
             "block_structure",
             "scale_block_structure",
-            "scale_fit_iterations",
             "scale_dtype",
         ):
             if data.get(field) is None:
@@ -354,14 +340,6 @@ class QuantizationArgs(BaseModel, use_enum_values=True):
                 raise error
             return list(value)
         raise error
-
-    @field_validator("scale_fit_iterations", mode="before")
-    def validate_scale_fit_iterations(cls, value) -> int | None:
-        if value is None:
-            return value
-        if not isinstance(value, int) or isinstance(value, bool) or value < 0:
-            raise ValueError("scale_fit_iterations must be a non-negative integer")
-        return value
 
     @field_validator("strategy", mode="before")
     def validate_strategy(cls, value) -> QuantizationStrategy | None:
@@ -460,12 +438,6 @@ class QuantizationArgs(BaseModel, use_enum_values=True):
             and model.type != QuantizationType.CODEBOOK
         ):
             raise ValueError("scale_block_structure is currently supported for LUT-B")
-        if (
-            model.scale_fit_iterations is not None
-            and model.type != QuantizationType.CODEBOOK
-        ):
-            raise ValueError("scale_fit_iterations is currently supported for LUT-B")
-
         # validate dynamic quantization
         if dynamic:
             supported_strategies = (
