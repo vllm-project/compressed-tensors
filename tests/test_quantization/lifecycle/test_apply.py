@@ -21,7 +21,11 @@ from compressed_tensors.quantization import (
     QuantizationType,
 )
 from compressed_tensors.quantization.lifecycle import apply_quantization_config
-from compressed_tensors.utils import is_match, match_named_modules
+from compressed_tensors.utils import (
+    consolidate_module_names,
+    is_match,
+    match_named_modules,
+)
 from transformers import AutoModelForCausalLM
 
 
@@ -231,9 +235,28 @@ def test_from_pretrained(config: QuantizationConfig):
     model = AutoModelForCausalLM.from_pretrained("nm-testing/llama2.c-stories15M")
     apply_quantization_config(model, config)
     _config = QuantizationConfig.from_pretrained(model)
-    assert list(_config.config_groups.values()) == list(config.config_groups.values())
     assert _config.kv_cache_scheme == config.kv_cache_scheme
     assert _config.ignore == config.ignore
+    saved_groups = list(_config.config_groups.values())
+    original_groups = list(config.config_groups.values())
+    assert len(saved_groups) == len(original_groups)
+    for saved, original in zip(saved_groups, original_groups):
+        # Linear stays as written. Other class names, such as
+        # LlamaAttention, are replaced by the checkpoint names of the
+        # modules that carry the scheme.
+        if original.targets == ["Linear"]:
+            assert saved.targets == original.targets
+            assert saved == original
+            continue
+        matched = [
+            name
+            for name, module in model.named_modules()
+            if getattr(module, "quantization_scheme", None) is not None
+            and module.quantization_scheme.targets == original.targets
+        ]
+        assert saved.targets == consolidate_module_names(matched)
+        assert saved.targets != original.targets
+        assert saved.input_activations == original.input_activations
 
 
 def test_serialize_config_tinyllama():
@@ -249,7 +272,7 @@ def test_serialize_config_tinyllama():
 
     serialized_config = QuantizationConfig.from_pretrained(model)
     assert len(serialized_config.config_groups) == 2
-    assert serialized_config.config_groups["group_0"].targets == ["Embedding"]
+    assert serialized_config.config_groups["group_0"].targets == ["model.embed_tokens"]
     assert serialized_config.config_groups["group_0"].input_activations is None
     assert serialized_config.config_groups["group_1"].targets == ["Linear"]
     assert serialized_config.config_groups["group_1"].input_activations is not None
