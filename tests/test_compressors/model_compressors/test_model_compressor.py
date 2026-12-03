@@ -245,6 +245,45 @@ class TestModelCompressorCompression:
         assert len(model._forward_pre_hooks) == 0
         assert not hasattr(model, "ct_decompress_hook")
 
+    def test_decompress_hook_with_accelerate_hook_on_root(self):
+        """Test that the first forward works when accelerate hooks the root module."""
+        accelerate_hooks = pytest.importorskip("accelerate.hooks")
+
+        def make_model():
+            torch.manual_seed(0)
+            model = nn.Sequential(nn.Linear(128, 64, bias=False))
+            config = QuantizationConfig(config_groups={"W4A16": ["Linear"]})
+            apply_quantization_config(model, config)
+            weight = model[0].weight
+            scale = weight.abs().unflatten(-1, (-1, 128)).amax(dim=-1) / 7.0
+            model[0].weight_scale.data = scale
+            return model
+
+        expected = make_model()
+        compressor = ModelCompressor.from_pretrained_model(expected)
+        compressor.compress_model(expected)
+        compressor.decompress_model(expected)
+
+        model = make_model()
+        compressor = ModelCompressor.from_pretrained_model(model)
+        compressor.compress_model(model)
+        accelerate_hooks.add_hook_to_module(
+            model,
+            accelerate_hooks.AlignDevicesHook(
+                execution_device="cpu", io_same_device=True
+            ),
+        )
+
+        x = torch.randn(2, 128)
+        for _ in range(3):
+            assert torch.equal(model(x), expected(x))
+
+        assert not hasattr(model, "ct_decompress_hook")
+        assert not hasattr(model, "_hf_hook")
+        assert not hasattr(model, "_old_forward")
+        assert len(model._forward_pre_hooks) == 0
+        assert len(model._forward_hooks) == 0
+
     def test_compress_model_updates_format_in_config(self):
         """Test that from_pretrained_model infers and sets the format correctly."""
         model = DummyLinear()
