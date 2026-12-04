@@ -48,12 +48,12 @@ class QuantizationScheme(BaseModel, use_enum_values=True):
         inputs = model.input_activations
         outputs = model.output_activations
         weights = model.weights
-        format = model.format
+        compression_format = model.format
 
-        if inputs is not None and inputs.type == QuantizationType.CODEBOOK:
-            raise ValueError("Codebook quantization is only supported for weights")
-
-        if outputs is not None and outputs.type == QuantizationType.CODEBOOK:
+        if any(
+            args is not None and args.type == QuantizationType.CODEBOOK
+            for args in (inputs, outputs)
+        ):
             raise ValueError("Codebook quantization is only supported for weights")
 
         if weights is not None and weights.type == QuantizationType.CODEBOOK:
@@ -64,10 +64,10 @@ class QuantizationScheme(BaseModel, use_enum_values=True):
                     "scale_dtype=None or torch.uint8 (E8M0); sub_block_structure "
                     "must divide block_structure"
                 )
-            if format not in (None, CompressionFormat.lut_b):
-                raise ValueError(
-                    "Codebook weights must use the lut-b compression format"
-                )
+            if compression_format not in (None, CompressionFormat.lut_b):
+                raise ValueError("LUT-B codebook weights must use the lut-b format")
+        elif compression_format == CompressionFormat.lut_b:
+            raise ValueError("The lut-b format requires LUT-B codebook weights")
 
         if inputs is not None:
             if inputs.strategy not in (
