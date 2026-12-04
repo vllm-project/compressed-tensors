@@ -440,7 +440,7 @@ class QuantizationArgs(BaseModel, use_enum_values=True):
             raise ValueError(f"Block structure requires block strategy\n{model}")
 
         if sub_block_structure is not None and model.type != QuantizationType.CODEBOOK:
-            raise ValueError("sub_block_structure is currently supported for LUT-B")
+            raise ValueError("sub_block_structure is only supported for LUT-B")
         # validate dynamic quantization
         if dynamic:
             supported_strategies = (
