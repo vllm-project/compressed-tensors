@@ -8,7 +8,7 @@ into their kernel-specific layouts after checkpoint loading.
 
 The tile geometry (block shape, codebook size and packed byte count) is derived
 from ``block_structure`` and ``num_bits``. The scale tensor geometry is derived
-from ``scale_block_structure``; omitting it keeps one scale per codebook tile.
+from ``sub_block_structure``; omitting it keeps one scale per codebook tile.
 Callers are expected to have validated the args with
 :func:`is_lut_b_quantization` first. A codebook tile stores one or more uint8
 E8M0 exponents alongside its normalized E4M3 codebook.
@@ -44,7 +44,7 @@ def is_lut_b_quantization(args: QuantizationArgs) -> bool:
     """Return whether quantization args describe the canonical LUT-B format."""
     if args.block_structure is None:
         return False
-    scale_block = args.scale_block_structure or args.block_structure
+    sub_block = args.sub_block_structure or args.block_structure
     return (
         args.type == QuantizationType.CODEBOOK
         and args.num_bits == 3
@@ -52,11 +52,11 @@ def is_lut_b_quantization(args: QuantizationArgs) -> bool:
         and isinstance(args.block_structure, list)
         and len(args.block_structure) == 2
         and args.scale_dtype in (None, torch.uint8)
-        and isinstance(scale_block, list)
-        and len(scale_block) == 2
+        and isinstance(sub_block, list)
+        and len(sub_block) == 2
         and all(
-            block_size % scale_size == 0
-            for block_size, scale_size in zip(args.block_structure, scale_block)
+            block_size % sub_block_size == 0
+            for block_size, sub_block_size in zip(args.block_structure, sub_block)
         )
     )
 
@@ -236,19 +236,19 @@ def _lut_b_scale_geometry(
 ) -> tuple[int, int, int, int, int, int]:
     """Return tile and scale-block geometry plus scale count per tile."""
     block_n, block_k = args.block_structure
-    scale_n, scale_k = args.scale_block_structure or args.block_structure
-    if block_n % scale_n or block_k % scale_k:
+    sub_block_n, sub_block_k = args.sub_block_structure or args.block_structure
+    if block_n % sub_block_n or block_k % sub_block_k:
         raise ValueError(
-            "LUT-B scale_block_structure must divide block_structure; got "
-            f"{args.scale_block_structure} inside {args.block_structure}"
+            "LUT-B sub_block_structure must divide block_structure; got "
+            f"{args.sub_block_structure} inside {args.block_structure}"
         )
-    scale_rows = block_n // scale_n
-    scale_columns = block_k // scale_k
+    scale_rows = block_n // sub_block_n
+    scale_columns = block_k // sub_block_k
     return (
         block_n,
         block_k,
-        scale_n,
-        scale_k,
+        sub_block_n,
+        sub_block_k,
         scale_rows * scale_columns,
         scale_rows,
     )
@@ -256,7 +256,7 @@ def _lut_b_scale_geometry(
 
 def _lut_b_scale_grid(args: QuantizationArgs) -> tuple[int, int]:
     block_n, block_k, _, _, _, scale_rows = _lut_b_scale_geometry(args)
-    scale_k = (args.scale_block_structure or args.block_structure)[1]
+    scale_k = (args.sub_block_structure or args.block_structure)[1]
     return scale_rows, block_k // scale_k
 
 
@@ -552,7 +552,7 @@ def quantize_lut_b(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Create packed LUT-B indices, E4M3 codebooks and E8M0 scales.
 
-    ``scale_block_structure`` defines the scale granularity inside each
+    ``sub_block_structure`` defines the sub-block granularity inside each
     codebook tile. With one scale per tile, LUT-B fits one DP codebook at the
     usual amax scale. With multiple scales, the default is one provisional DP
     fit, a per-scale exponent search over offsets ±2, and a final DP fit.

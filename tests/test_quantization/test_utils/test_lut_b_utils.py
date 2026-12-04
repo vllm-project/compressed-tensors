@@ -3,8 +3,7 @@
 
 import pytest
 import torch
-from compressed_tensors.quantization import QuantizationArgs
-from compressed_tensors.quantization.lifecycle.forward import fake_quantize
+from compressed_tensors.quantization import QuantizationArgs, fake_codebook_quantize
 from compressed_tensors.quantization.quant_scheme import preset_name_to_scheme
 from compressed_tensors.quantization.utils import (
     dequantize_lut_b,
@@ -175,12 +174,12 @@ def test_lut_b_fused_expert_tensors_match_stacked_2d_results():
     torch.testing.assert_close(scales, torch.stack([item[2] for item in stacked]))
 
 
-def test_lut_b_public_fake_quantize_dispatches_to_codebook_qdq():
+def test_lut_b_fake_codebook_quantize_matches_codebook_qdq():
     torch.manual_seed(1)
     weight = torch.randn(8, 64)
     args = preset_name_to_scheme("LUTB", ["Linear"]).weights
 
-    reconstructed = fake_quantize(weight, None, None, args)
+    reconstructed = fake_codebook_quantize(weight, args)
 
     torch.testing.assert_close(reconstructed, fake_quantize_lut_b(weight, args))
 

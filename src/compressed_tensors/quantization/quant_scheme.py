@@ -61,7 +61,7 @@ class QuantizationScheme(BaseModel, use_enum_values=True):
                 raise ValueError(
                     "Codebook weights currently require the LUT-B contract: "
                     "num_bits=3, strategy='block', a 2D block_structure, and "
-                    "scale_dtype=None or torch.uint8 (E8M0); scale_block_structure "
+                    "scale_dtype=None or torch.uint8 (E8M0); sub_block_structure "
                     "must divide block_structure"
                 )
             if format not in (None, CompressionFormat.lut_b):
@@ -194,7 +194,6 @@ LUTB = dict(
         type=QuantizationType.CODEBOOK,
         strategy=QuantizationStrategy.BLOCK,
         block_structure=[8, 64],
-        scale_block_structure=[8, 64],
         scale_dtype=torch.uint8,
         symmetric=True,
         dynamic=False,
@@ -209,7 +208,7 @@ LUTB_BLOCK32 = dict(
         type=QuantizationType.CODEBOOK,
         strategy=QuantizationStrategy.BLOCK,
         block_structure=[8, 64],
-        scale_block_structure=[1, 32],
+        sub_block_structure=[1, 32],
         scale_dtype=torch.uint8,
         symmetric=True,
         dynamic=False,
