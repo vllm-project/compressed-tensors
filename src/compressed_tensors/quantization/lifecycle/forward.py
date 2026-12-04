@@ -4,6 +4,7 @@
 from functools import wraps
 
 import torch
+from compressed_tensors.quantization.lifecycle.codebook import fake_codebook_quantize
 from compressed_tensors.quantization.lifecycle.forward_helpers import (
     _apply_quantize_op,
     _process_block,
@@ -20,7 +21,6 @@ from compressed_tensors.quantization.quant_scheme import QuantizationScheme
 from compressed_tensors.quantization.utils import (
     calculate_range,
     compute_dynamic_scales_and_zp,
-    fake_quantize_lut_b,
 )
 from compressed_tensors.utils import patch_attr
 from torch.nn import Module
@@ -57,13 +57,13 @@ def quantize(
     :param args: quantization args dictating how to quantize x
     :param dtype: optional dtype to cast the quantized output to
     :param global_scale: optional constant to scale the quantization scale during QDQ
-    :return: fake quantized tensor
+    :return: quantized tensor
     """
 
     if args.type == QuantizationType.CODEBOOK:
         raise ValueError(
             "Codebook quantization produces indices and a codebook; "
-            "use quantize_lut_b instead"
+            "use codebook_quantize instead"
         )
 
     return _process_quantization(
@@ -102,6 +102,12 @@ def dequantize(
     if args is None:
         raise ValueError("Infering qargs from shape is no longer supported")
 
+    if args.type == QuantizationType.CODEBOOK:
+        raise ValueError(
+            "Generic dequantize supports affine quantization only; "
+            "use codebook_dequantize for codebook formats"
+        )
+
     if dtype is None:
         dtype = scale.dtype
 
@@ -124,7 +130,6 @@ def fake_quantize(
     zero_point: torch.Tensor,
     args: QuantizationArgs,
     global_scale: torch.Tensor | None = None,
-    codebooks: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """
     Fake quantize the input tensor x by quantizing then dequantizing with
@@ -138,11 +143,13 @@ def fake_quantize(
     :param zero_point: zero point tensor
     :param args: quantization args dictating how to quantize x
     :param global_scale: optional constant to scale the quantization scale during QDQ
-    :param codebooks: optional precomputed codebooks, only for codebook QDQ
     :return: fake quantized tensor
     """
     if args.type == QuantizationType.CODEBOOK:
-        return fake_quantize_lut_b(x, args, codebooks, scale)
+        raise ValueError(
+            "Generic fake_quantize supports affine quantization only; "
+            "use fake_codebook_quantize for codebook formats"
+        )
 
     return _process_quantization(
         x=x,
@@ -288,7 +295,7 @@ def forward_quantize(
     if args.type == QuantizationType.CODEBOOK:
         if base_name != "weight":
             raise ValueError("Codebook quantization is only supported for weights")
-        return fake_quantize_lut_b(
+        return fake_codebook_quantize(
             value,
             args,
             getattr(module, "weight_codebook", None),
