@@ -4,6 +4,7 @@
 from functools import wraps
 
 import torch
+from compressed_tensors.quantization.lifecycle.codebook import fake_codebook_quantize
 from compressed_tensors.quantization.lifecycle.forward_helpers import (
     _apply_quantize_op,
     _process_block,
@@ -13,6 +14,7 @@ from compressed_tensors.quantization.quant_args import (
     DynamicType,
     QuantizationArgs,
     QuantizationStrategy,
+    QuantizationType,
 )
 from compressed_tensors.quantization.quant_config import QuantizationStatus
 from compressed_tensors.quantization.quant_scheme import QuantizationScheme
@@ -55,8 +57,14 @@ def quantize(
     :param args: quantization args dictating how to quantize x
     :param dtype: optional dtype to cast the quantized output to
     :param global_scale: optional constant to scale the quantization scale during QDQ
-    :return: fake quantized tensor
+    :return: quantized tensor
     """
+
+    if args.type == QuantizationType.CODEBOOK:
+        raise ValueError(
+            "Codebook quantization produces indices and a codebook; "
+            "use codebook_quantize instead"
+        )
 
     return _process_quantization(
         x=x,
@@ -93,6 +101,12 @@ def dequantize(
     """
     if args is None:
         raise ValueError("Infering qargs from shape is no longer supported")
+
+    if args.type == QuantizationType.CODEBOOK:
+        raise ValueError(
+            "Generic dequantize supports affine quantization only; "
+            "use codebook_dequantize for codebook formats"
+        )
 
     if dtype is None:
         dtype = scale.dtype
@@ -131,6 +145,12 @@ def fake_quantize(
     :param global_scale: optional constant to scale the quantization scale during QDQ
     :return: fake quantized tensor
     """
+    if args.type == QuantizationType.CODEBOOK:
+        raise ValueError(
+            "Generic fake_quantize supports affine quantization only; "
+            "use fake_codebook_quantize for codebook formats"
+        )
+
     return _process_quantization(
         x=x,
         scale=scale,
@@ -272,6 +292,15 @@ def forward_quantize(
         # skip quantization
         return value
 
+    if args.type == QuantizationType.CODEBOOK:
+        if base_name != "weight":
+            raise ValueError("Codebook quantization is only supported for weights")
+        return fake_codebook_quantize(
+            value,
+            args,
+            getattr(module, "weight_codebook", None),
+            getattr(module, "weight_scale", None),
+        )
     global_scale = getattr(module, f"{base_name}_global_scale", None)
 
     if args.dynamic in (True, DynamicType.LOCAL):

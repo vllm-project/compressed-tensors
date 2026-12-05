@@ -4,6 +4,7 @@
 # flake8: noqa
 # isort: skip_file
 
+from .codebook import *
 from .forward import *
 from .initialize import *
 from .compressed import *
