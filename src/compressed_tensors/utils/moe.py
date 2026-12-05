@@ -16,6 +16,7 @@ __all__ = [
     "get_num_experts_per_tok",
     "common_prefix_len",
     "find_expert_index",
+    "find_expert_module",
     "extract_expert_index",
     "renumber_expert_name",
     "build_expert_to_router_map",
@@ -87,6 +88,21 @@ def find_expert_index(parts: list[str]) -> tuple[int, int] | None:
                 return i + 1, int(parts[i + 1])
             except ValueError:
                 continue
+    return None
+
+
+def find_expert_module(parts: list[str]) -> int | None:
+    """
+    Locate the expert module in a dot-split tensor name.
+
+    Returns the position of the first segment containing 'expert' (e.g.
+    'experts'), or None if no such segment exists. The expert index of a
+    linearized tensor name is inserted directly after this position, where
+    :func:`find_expert_index` then locates it.
+    """
+    for i, part in enumerate(parts):
+        if "expert" in part.lower():
+            return i
     return None
 
 
