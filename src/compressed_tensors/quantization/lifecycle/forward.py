@@ -123,11 +123,46 @@ def dequantize(
     )
 
 
-@torch.no_grad()
+class _StraightThroughEstimator(torch.autograd.Function):
+    """
+    Straight-through estimator (STE) for fake quantization.
+
+    Computes the fake-quantized tensor without tracking gradients in the forward pass
+    so the result is bit-exact with `_process_quantization`, while passing upstream
+    gradients straight through to `x` in the backward pass.
+    """
+
+    @staticmethod
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        scale: torch.Tensor,
+        zero_point: torch.Tensor | None,
+        args: QuantizationArgs,
+        global_scale: torch.Tensor | None,
+    ) -> torch.Tensor:
+        ctx.input_dtype = x.dtype
+        return _process_quantization(
+            x=x,
+            scale=scale,
+            zero_point=zero_point,
+            args=args,
+            do_quantize=True,
+            do_dequantize=True,
+            global_scale=global_scale,
+        )
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor):
+        if grad_output.dtype != ctx.input_dtype:
+            grad_output = grad_output.to(ctx.input_dtype)
+        return grad_output, None, None, None, None
+
+
 def fake_quantize(
     x: torch.Tensor,
     scale: torch.Tensor,
-    zero_point: torch.Tensor,
+    zero_point: torch.Tensor | None,
     args: QuantizationArgs,
     global_scale: torch.Tensor | None = None,
 ) -> torch.Tensor:
@@ -137,6 +172,10 @@ def fake_quantize(
     token, group, tensor-group, block, and attention-head quantization. Group-based
     quantization requires the final input dimension to be divisible by ``group_size``.
     Codebook formats use :func:`codebook_fake_quantize` instead.
+
+    When autograd is enabled and ``x.requires_grad`` is True, applies a
+    straight-through estimator (STE) so gradients flow through ``x`` without
+    altering the bit-exact quantized forward output.
 
     :param x: Input tensor
     :param scale: scale tensor
@@ -150,6 +189,9 @@ def fake_quantize(
             "Generic fake_quantize supports affine quantization only; "
             "use codebook_fake_quantize for codebook formats"
         )
+
+    if torch.is_grad_enabled() and x.requires_grad:
+        return _StraightThroughEstimator.apply(x, scale, zero_point, args, global_scale)
 
     return _process_quantization(
         x=x,
@@ -313,9 +355,10 @@ def forward_quantize(
 
     if args.dynamic in (True, DynamicType.LOCAL):
         # dynamic quantization - determine the scale/zp on the fly
-        scale, zero_point = compute_dynamic_scales_and_zp(
-            value=value, args=args, module=module, global_scale=global_scale
-        )
+        with torch.no_grad():
+            scale, zero_point = compute_dynamic_scales_and_zp(
+                value=value, args=args, module=module, global_scale=global_scale
+            )
     else:
         # static quantization - get scale and zero point from layer
         scale = getattr(module, f"{base_name}_scale")

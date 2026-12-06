@@ -21,6 +21,7 @@ from compressed_tensors.quantization.lifecycle.initialize import (
     initialize_module_for_quantization,
 )
 from compressed_tensors.quantization.quant_args import (
+    DynamicType,
     QuantizationArgs,
     QuantizationStrategy,
     QuantizationType,
@@ -1227,3 +1228,381 @@ def test_calculate_range_memoized_on_field_values():
     q_min_8, q_max_8 = calculate_range(QuantizationArgs(num_bits=8, type="int"), device)
     assert q_min_8.item() == -128.0
     assert q_max_8.item() == 127.0
+
+
+@pytest.mark.parametrize(
+    "input_args,weight_args,global_scale",
+    [
+        pytest.param(
+            QuantizationArgs(
+                num_bits=8,
+                type="float",
+                strategy=QuantizationStrategy.GROUP,
+                group_size=128,
+                symmetric=True,
+                dynamic=True,
+            ),
+            QuantizationArgs(
+                num_bits=8,
+                type="int",
+                strategy=QuantizationStrategy.TENSOR,
+                symmetric=True,
+            ),
+            None,
+            id="fp8_group128_dynamic",
+        ),
+        pytest.param(
+            QuantizationArgs(
+                num_bits=8,
+                type="int",
+                strategy=QuantizationStrategy.TOKEN,
+                symmetric=True,
+                dynamic=True,
+            ),
+            QuantizationArgs(
+                num_bits=8,
+                type="int",
+                strategy=QuantizationStrategy.TENSOR,
+                symmetric=True,
+            ),
+            None,
+            id="int8_token_dynamic",
+        ),
+        pytest.param(
+            QuantizationArgs(
+                num_bits=8,
+                type="int",
+                strategy=QuantizationStrategy.TENSOR,
+                symmetric=True,
+                dynamic=False,
+            ),
+            QuantizationArgs(
+                num_bits=8,
+                type="int",
+                strategy=QuantizationStrategy.TENSOR,
+                symmetric=True,
+            ),
+            None,
+            id="int8_tensor_static",
+        ),
+        pytest.param(
+            QuantizationArgs(
+                num_bits=4,
+                type="float",
+                strategy=QuantizationStrategy.TENSOR_GROUP,
+                group_size=16,
+                symmetric=True,
+                dynamic=DynamicType.LOCAL,
+                scale_dtype=torch.float8_e4m3fn,
+            ),
+            QuantizationArgs(
+                num_bits=8,
+                type="int",
+                strategy=QuantizationStrategy.TENSOR,
+                symmetric=True,
+            ),
+            torch.tensor([1.0]),
+            id="fp4_tensor_group_local_dynamic",
+        ),
+    ],
+)
+def test_fake_quantize_ste_chained_linear_input_activations(
+    create_quantization_scheme,
+    mock_per_tensor_calibration,
+    input_args,
+    weight_args,
+    global_scale,
+):
+    """
+    Gradients must flow through activation QDQ via STE across chained Linear layers
+    (e.g. during QAT/QAD replay) while keeping weight quantization on `weight.data`
+    working cleanly without double-STE or autograd errors.
+    """
+    torch.manual_seed(0)
+    layer1 = Linear(128, 128, bias=False)
+    layer2 = Linear(128, 128, bias=False)
+
+    scheme = create_quantization_scheme(
+        targets=["Linear"],
+        weights=weight_args,
+        input_activations=input_args,
+    )
+
+    x = torch.randn(4, 128, requires_grad=True)
+    for layer in (layer1, layer2):
+        initialize_module_for_quantization(layer, scheme)
+        layer.quantization_status = QuantizationStatus.CALIBRATION
+        mock_per_tensor_calibration(layer, "weight", value=layer.weight.data)
+        if not input_args.dynamic:
+            mock_per_tensor_calibration(layer, "input", value=x.detach())
+        if global_scale is not None:
+            layer.input_global_scale.data.copy_(global_scale)
+
+    # Capture quantized inputs/weights for exact analytical STE reference
+    with torch.no_grad():
+        x_q = forward_quantize(layer1, x.detach(), "input", input_args)
+        w1_q = forward_quantize(layer1, layer1.weight.data, "weight", weight_args)
+        h_pre = torch.nn.functional.linear(x_q, w1_q)
+        h = torch.relu(h_pre)
+        h_q = forward_quantize(layer2, h, "input", input_args)
+        w2_q = forward_quantize(layer2, layer2.weight.data, "weight", weight_args)
+
+    out = layer2(torch.relu(layer1(x)))
+    grad_out = torch.randn_like(out)
+    out.backward(grad_out)
+
+    assert layer2.weight.grad is not None
+    assert layer1.weight.grad is not None
+    assert x.grad is not None
+    assert torch.isfinite(layer1.weight.grad).all()
+    assert torch.isfinite(layer2.weight.grad).all()
+    assert torch.isfinite(x.grad).all()
+    assert layer1.weight.grad.abs().sum() > 0
+    assert x.grad.abs().sum() > 0
+
+    # Exact STE backward check: dL/dh = grad_out @ W2_q, masked by ReLU
+    expected_w2_grad = grad_out.t() @ h_q
+    expected_dh = grad_out @ w2_q
+    expected_dh_pre = expected_dh * (h_pre > 0).to(expected_dh.dtype)
+    expected_w1_grad = expected_dh_pre.t() @ x_q
+    expected_x_grad = expected_dh_pre @ w1_q
+
+    assert torch.allclose(layer2.weight.grad, expected_w2_grad, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(layer1.weight.grad, expected_w1_grad, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(x.grad, expected_x_grad, atol=1e-5, rtol=1e-5)
+
+
+def test_fake_quantize_ste_residual_mlp_block(
+    create_quantization_scheme, mock_per_tensor_calibration
+):
+    """
+    In a residual MLP block `y = x + l2(relu(l1(x)))` with quantized weights and
+    input activations, l1.weight must receive exact STE gradients from l2.
+    """
+    torch.manual_seed(42)
+    l1 = Linear(128, 128, bias=False)
+    l2 = Linear(128, 128, bias=False)
+    scheme = create_quantization_scheme(
+        targets=["Linear"],
+        weights=QuantizationArgs(
+            num_bits=8, type="int", strategy=QuantizationStrategy.TENSOR, symmetric=True
+        ),
+        input_activations=QuantizationArgs(
+            num_bits=8,
+            type="float",
+            strategy=QuantizationStrategy.GROUP,
+            group_size=128,
+            symmetric=True,
+            dynamic=True,
+        ),
+    )
+    for layer in (l1, l2):
+        initialize_module_for_quantization(layer, scheme)
+        layer.quantization_status = QuantizationStatus.CALIBRATION
+        mock_per_tensor_calibration(layer, "weight", value=layer.weight.data)
+
+    x = torch.randn(3, 128, requires_grad=True)
+    with torch.no_grad():
+        x_q = forward_quantize(l1, x.detach(), "input", scheme.input_activations)
+        w1_q = forward_quantize(l1, l1.weight.data, "weight", scheme.weights)
+        h_pre = torch.nn.functional.linear(x_q, w1_q)
+        w2_q = forward_quantize(l2, l2.weight.data, "weight", scheme.weights)
+
+    y = x + l2(torch.relu(l1(x)))
+    dy = torch.randn_like(y)
+    y.backward(dy)
+
+    assert l1.weight.grad is not None
+    expected_dh = dy @ w2_q
+    expected_l1_grad = (expected_dh * (h_pre > 0).to(expected_dh.dtype)).t() @ x_q
+    assert torch.allclose(l1.weight.grad, expected_l1_grad, atol=1e-5, rtol=1e-5)
+
+
+def test_fake_quantize_ste_output_activations(
+    create_quantization_scheme, mock_per_tensor_calibration
+):
+    """
+    Quantizing output_activations (alone or with weights + input_activations) must
+    preserve requires_grad, support subsequent in-place ops (e.g. relu_), and
+    propagate STE gradients to weights and inputs.
+    """
+    torch.manual_seed(7)
+    layer = Linear(32, 32, bias=False)
+    scheme = create_quantization_scheme(
+        targets=["Linear"],
+        weights=QuantizationArgs(
+            num_bits=8, type="int", strategy=QuantizationStrategy.TENSOR, symmetric=True
+        ),
+        input_activations=QuantizationArgs(
+            num_bits=8, type="int", strategy=QuantizationStrategy.TENSOR, symmetric=True
+        ),
+        output_activations=QuantizationArgs(
+            num_bits=8, type="int", strategy=QuantizationStrategy.TENSOR, symmetric=True
+        ),
+    )
+    initialize_module_for_quantization(layer, scheme)
+    layer.quantization_status = QuantizationStatus.CALIBRATION
+
+    x = torch.randn(4, 32, requires_grad=True)
+    mock_per_tensor_calibration(layer, "weight", value=layer.weight.data)
+    mock_per_tensor_calibration(layer, "input", value=x.detach())
+    with torch.no_grad():
+        sample_out = torch.nn.functional.linear(x.detach(), layer.weight.data)
+    mock_per_tensor_calibration(layer, "output", value=sample_out)
+
+    y = layer(x)
+    assert y.requires_grad is True
+    assert y.grad_fn is not None
+
+    # In-place op after fake_quantize must not trigger autograd view+inplace error
+    y_act = torch.relu_(y)
+    y_act.sum().backward()
+
+    assert layer.weight.grad is not None
+    assert x.grad is not None
+    assert torch.isfinite(layer.weight.grad).all()
+    assert torch.isfinite(x.grad).all()
+    assert layer.weight.grad.abs().sum() > 0
+    assert x.grad.abs().sum() > 0
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("scale_dtype", [None, torch.float32])
+def test_fake_quantize_ste_bit_exact_and_dtype_preserving(dtype, scale_dtype):
+    """
+    STE fake_quantize must return a tensor bit-identical (`torch.equal`) to
+    `_process_quantization` across float32/float16/bfloat16 (avoiding BF16
+    `x + (q - x).detach()` cancellation drift) and preserve `x.dtype` on `x.grad`.
+    """
+    torch.manual_seed(123)
+    args = QuantizationArgs(
+        num_bits=8, type="int", strategy=QuantizationStrategy.TENSOR, symmetric=True
+    )
+    x = torch.randn(8, 16, dtype=dtype, requires_grad=True)
+    scale = torch.tensor([0.037], dtype=scale_dtype or dtype)
+    zero_point = torch.zeros(1, dtype=scale.dtype)
+
+    expected_q = _process_quantization(
+        x=x,
+        scale=scale,
+        zero_point=zero_point,
+        args=args,
+        do_quantize=True,
+        do_dequantize=True,
+    )
+    out = fake_quantize(x=x, scale=scale, zero_point=zero_point, args=args)
+
+    assert out.requires_grad is True
+    assert out.grad_fn is not None
+    assert torch.equal(out, expected_q)
+
+    upstream = torch.randn_like(out)
+    out.backward(upstream)
+    assert x.grad is not None
+    assert x.grad.dtype == dtype
+    assert torch.equal(x.grad, upstream.to(dtype))
+
+
+def test_fake_quantize_ste_zero_overhead_no_grad_and_detached_inputs():
+    """
+    Under torch.no_grad() or torch.inference_mode(), or when x.requires_grad is False,
+    fake_quantize must bypass STE and return a detached tensor with grad_fn is None.
+    """
+    args = QuantizationArgs(
+        num_bits=8, type="float", strategy=QuantizationStrategy.TENSOR, symmetric=True
+    )
+    scale = torch.tensor([0.05])
+    zero_point = torch.zeros(1)
+
+    x_grad = torch.randn(4, 8, requires_grad=True)
+    with torch.no_grad():
+        out_no_grad = fake_quantize(x_grad, scale, zero_point, args)
+    assert out_no_grad.requires_grad is False
+    assert out_no_grad.grad_fn is None
+
+    with torch.inference_mode():
+        out_infer = fake_quantize(x_grad, scale, zero_point, args)
+    assert out_infer.requires_grad is False
+    assert out_infer.grad_fn is None
+
+    x_no_grad = torch.randn(4, 8, requires_grad=False)
+    with torch.enable_grad():
+        out_detached = fake_quantize(x_no_grad, scale, zero_point, args)
+    assert out_detached.requires_grad is False
+    assert out_detached.grad_fn is None
+
+
+def test_fake_quantize_ste_torch_compile(
+    create_quantization_scheme, mock_per_tensor_calibration
+):
+    """
+    torch.compile(..., backend='aot_eager') must trace forward and STE backward
+    cleanly through quantized Linear layers with activation QDQ enabled.
+    """
+    torch.manual_seed(99)
+
+    class TwoLayerMLP(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.l1 = Linear(128, 128, bias=False)
+            self.l2 = Linear(128, 128, bias=False)
+
+        def forward(self, x):
+            return self.l2(torch.relu(self.l1(x)))
+
+    scheme = create_quantization_scheme(
+        targets=["Linear"],
+        weights=QuantizationArgs(
+            num_bits=8, type="int", strategy=QuantizationStrategy.TENSOR, symmetric=True
+        ),
+        input_activations=QuantizationArgs(
+            num_bits=8,
+            type="float",
+            strategy=QuantizationStrategy.GROUP,
+            group_size=128,
+            symmetric=True,
+            dynamic=True,
+        ),
+        output_activations=QuantizationArgs(
+            num_bits=8,
+            type="float",
+            strategy=QuantizationStrategy.GROUP,
+            group_size=128,
+            symmetric=True,
+            dynamic=True,
+        ),
+    )
+
+    eager_model = TwoLayerMLP()
+    compiled_model = TwoLayerMLP()
+    compiled_model.load_state_dict(eager_model.state_dict())
+
+    for model in (eager_model, compiled_model):
+        for layer in (model.l1, model.l2):
+            initialize_module_for_quantization(layer, scheme)
+            layer.quantization_status = QuantizationStatus.CALIBRATION
+            mock_per_tensor_calibration(layer, "weight", value=layer.weight.data)
+
+    compiled_fn = torch.compile(compiled_model, backend="aot_eager")
+
+    x_eager = torch.randn(4, 128, requires_grad=True)
+    x_compiled = x_eager.detach().clone().requires_grad_(True)
+
+    y_eager = eager_model(x_eager)
+    y_compiled = compiled_fn(x_compiled)
+    assert torch.allclose(y_compiled, y_eager, atol=1e-5, rtol=1e-5)
+
+    grad_out = torch.randn_like(y_eager)
+    y_eager.backward(grad_out)
+    y_compiled.backward(grad_out)
+
+    assert compiled_model.l1.weight.grad is not None
+    assert compiled_model.l2.weight.grad is not None
+    assert x_compiled.grad is not None
+    assert torch.allclose(
+        compiled_model.l1.weight.grad, eager_model.l1.weight.grad, atol=1e-5, rtol=1e-5
+    )
+    assert torch.allclose(
+        compiled_model.l2.weight.grad, eager_model.l2.weight.grad, atol=1e-5, rtol=1e-5
+    )
+    assert torch.allclose(x_compiled.grad, x_eager.grad, atol=1e-5, rtol=1e-5)
