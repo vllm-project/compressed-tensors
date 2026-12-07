@@ -130,27 +130,44 @@ class ModelOptNvfp4Converter(Converter):
         return tensors
 
     def get_dependencies(self, weight_name: str) -> set[str]:
+        """
+        Keep each quantized module's weight in the same job as its
+        ``weight_scale`` (and its ``k_scale``/``v_scale``, if any), so that
+        ``validate`` can match them even when the checkpoint stores them in
+        different shards.
+
+        Only modules that are NVFP4-quantized in the checkpoint carry a
+        ``weight_scale``, so the scale is the primary tensor and the weight is
+        its dependency. Keying on the weight instead would add dependencies to
+        unquantized weights (embeddings, lm_head, routers) whenever targets
+        are empty or ``"Linear"``, and those dependencies do not exist.
+
+        Targeting uses the same rules as ``process``: empty targets or
+        ``"Linear"`` select every module that is not ignored.
+        """
         module_name, _, param_name = weight_name.rpartition(".")
-        if (
-            any([match_name(module_name, target) for target in self.targets])
-            and not any([match_name(module_name, ignore) for ignore in self.ignore])
-            and param_name == "weight"
-        ):
-            deps = {
-                f"{module_name}.input_scale",
-                f"{module_name}.weight_scale",
-                f"{module_name}.weight_scale_2",
-            }
+        if param_name == "weight_scale":
+            dependency = f"{module_name}.weight"
+        elif param_name in ("k_scale", "v_scale") and self.kv_cache_scheme:
+            dependency = f"{module_name}.weight_scale"
+        else:
+            return set()
 
-            if self.kv_cache_scheme:
-                if module_name.endswith("k_proj"):
-                    deps.add(f"{module_name}.k_scale")
-                if module_name.endswith("v_proj"):
-                    deps.add(f"{module_name}.v_scale")
+        if not self._is_targeted(module_name):
+            return set()
 
-            return deps
+        return {dependency}
 
-        return set()
+    def _is_targeted(self, module_name: str) -> bool:
+        return any(
+            True
+            for _ in match_quantizable_tensors(
+                {f"{module_name}.weight": None},
+                self.ignore,
+                self.targets,
+                param_targets=("weight",),
+            )
+        )
 
     def _build_quant_config(self) -> QuantizationConfig:
         return QuantizationConfig(

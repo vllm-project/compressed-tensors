@@ -1,16 +1,22 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import json
+
 import pytest
 import torch
 from compressed_tensors.config import CompressionFormat
-from compressed_tensors.entrypoints.convert import ModelOptNvfp4Converter
+from compressed_tensors.entrypoints.convert import (
+    ModelOptNvfp4Converter,
+    convert_checkpoint,
+)
 from compressed_tensors.quantization import (
     QuantizationArgs,
     QuantizationConfig,
     QuantizationScheme,
     QuantizationStatus,
 )
+from safetensors.torch import load_file, save_file
 
 
 @pytest.mark.unit
@@ -75,26 +81,39 @@ def test_modelopt_nvfp4_converter_process():
 @pytest.mark.unit
 def test_modelopt_nvfp4_converter_get_dependencies():
     """
-    Test that get_dependencies returns the correct dependent tensors for
-    targeted weight tensors.
+    Test that get_dependencies ties each targeted module's weight_scale to its
+    weight, so both are loaded by the same job.
     """
     converter = ModelOptNvfp4Converter(targets=[r"re:.*down_proj$"])
 
-    # Targeted layer should have dependencies
-    deps = converter.get_dependencies("model.layer0.mlp.down_proj.weight")
-    assert deps == {
-        "model.layer0.mlp.down_proj.input_scale",
-        "model.layer0.mlp.down_proj.weight_scale",
-        "model.layer0.mlp.down_proj.weight_scale_2",
-    }
+    # Targeted layer: the weight is a dependency of its weight_scale
+    deps = converter.get_dependencies("model.layer0.mlp.down_proj.weight_scale")
+    assert deps == {"model.layer0.mlp.down_proj.weight"}
 
     # Non-targeted layer should have no dependencies
-    deps = converter.get_dependencies("model.layer0.mlp.up_proj.weight")
+    deps = converter.get_dependencies("model.layer0.mlp.up_proj.weight_scale")
     assert deps == set()
 
-    # Non-weight tensor should have no dependencies
-    deps = converter.get_dependencies("model.layer0.mlp.down_proj.weight_scale")
-    assert deps == set()
+    # Other tensors have no dependencies of their own
+    for param in ("weight", "weight_scale_2", "input_scale"):
+        deps = converter.get_dependencies(f"model.layer0.mlp.down_proj.{param}")
+        assert deps == set()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("targets", [(), ("Linear",)])
+def test_modelopt_nvfp4_converter_get_dependencies_all_modules(targets):
+    """
+    Empty targets and "Linear" select every module in `process`, so they must
+    select every module in `get_dependencies` too. Unquantized weights carry no
+    weight_scale and so get no dependencies.
+    """
+    converter = ModelOptNvfp4Converter(targets=targets, ignore=["lm_head"])
+    module = "model.layers.0.mlp.down_proj"
+
+    assert converter.get_dependencies(f"{module}.weight_scale") == {f"{module}.weight"}
+    assert converter.get_dependencies("model.embed_tokens.weight") == set()
+    assert converter.get_dependencies("lm_head.weight_scale") == set()
 
 
 @pytest.mark.unit
@@ -340,3 +359,82 @@ def test_modelopt_nvfp4_validate_leaves_unselected_packed_weights(kwargs):
     result = ModelOptNvfp4Converter(**kwargs).validate(dict(tensors))
 
     assert result == tensors
+
+
+def _save_modelopt_checkpoint(path, shards):
+    weight_map = {}
+    for shard_name, tensors in shards.items():
+        save_file(tensors, str(path / shard_name))
+        weight_map.update({name: shard_name for name in tensors})
+    with open(path / "model.safetensors.index.json", "w") as file:
+        json.dump({"metadata": {}, "weight_map": weight_map}, file)
+    with open(path / "config.json", "w") as file:
+        json.dump({"model_type": "llama"}, file)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        pytest.param({}, id="default"),
+        pytest.param({"targets": ["Linear"], "ignore": ["lm_head"]}, id="linear"),
+        pytest.param({"targets": [r"re:.*proj$"]}, id="regex"),
+        pytest.param(
+            {
+                "targets": ["Linear"],
+                "ignore": ["lm_head"],
+                "kv_cache_scheme": QuantizationArgs(
+                    num_bits=8, dynamic=False, type="float"
+                ),
+            },
+            id="linear-kv-cache",
+        ),
+    ],
+)
+def test_modelopt_nvfp4_convert_checkpoint_scales_in_other_shard(tmp_path, kwargs):
+    """
+    A quantized module's weight and its scales can be saved in different
+    shards. Conversion must load them together whatever the targets are.
+    """
+    module = "model.layers.0.self_attn.k_proj"
+    weight = torch.full((64, 32), 0x12, dtype=torch.uint8)
+    source, save = tmp_path / "source", tmp_path / "converted"
+    source.mkdir()
+    shard_2 = {
+        f"{module}.weight_scale": torch.ones(64, 4).to(torch.float8_e4m3fn),
+        f"{module}.weight_scale_2": torch.tensor([0.25]),
+        f"{module}.input_scale": torch.tensor([0.5]),
+    }
+    if "kv_cache_scheme" in kwargs:
+        shard_2[f"{module}.k_scale"] = torch.tensor([2.0])
+    _save_modelopt_checkpoint(
+        source,
+        {
+            "model-00001-of-00002.safetensors": {
+                "model.embed_tokens.weight": torch.ones(128, 64, dtype=torch.bfloat16),
+                f"{module}.weight": weight,
+            },
+            "model-00002-of-00002.safetensors": shard_2,
+        },
+    )
+
+    convert_checkpoint(
+        source, save, ModelOptNvfp4Converter(**kwargs), max_workers=1, device="cpu"
+    )
+
+    with open(save / "model.safetensors.index.json") as file:
+        weight_map = json.load(file)["weight_map"]
+    tensors = {}
+    for shard_name in set(weight_map.values()):
+        tensors.update(load_file(str(save / shard_name)))
+
+    assert set(tensors) == set(weight_map)
+    assert torch.equal(tensors[f"{module}.weight_packed"], weight)
+    assert f"{module}.weight" not in tensors
+    torch.testing.assert_close(
+        tensors[f"{module}.weight_global_scale"], torch.tensor([4.0])
+    )
+    torch.testing.assert_close(
+        tensors[f"{module}.input_global_scale"], torch.tensor([2.0])
+    )
+    assert tensors["model.embed_tokens.weight"].dtype == torch.bfloat16
