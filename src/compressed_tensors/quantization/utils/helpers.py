@@ -70,7 +70,7 @@ def calculate_qparams(
     if quantization_args.type == QuantizationType.CODEBOOK:
         raise ValueError(
             "calculate_qparams supports affine quantization only; "
-            "use calculate_codebook for codebook formats"
+            "codebook qparams must be fitted by a higher-level codebook observer"
         )
 
     # based on the implementations for consuming quantized values,

@@ -299,8 +299,9 @@ def forward_quantize(
         scales = getattr(module, "weight_scale", None)
         if codebooks is None or scales is None:
             raise ValueError(
-                "Codebook qparams are not initialized; call calculate_codebook "
-                "and attach weight_codebook and weight_scale before fake quantization"
+                "Codebook qparams are not initialized; fit them in a codebook "
+                "observer and attach weight_codebook and weight_scale before "
+                "fake quantization"
             )
         return fake_codebook_quantize(
             value,

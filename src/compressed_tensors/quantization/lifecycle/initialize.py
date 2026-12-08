@@ -26,7 +26,7 @@ from compressed_tensors.quantization import (
     QuantizationType,
 )
 from compressed_tensors.quantization.lifecycle.forward import set_forward_quantized
-from compressed_tensors.quantization.utils import strategy_cdiv
+from compressed_tensors.quantization.utils import is_lut_b_quantization, strategy_cdiv
 from compressed_tensors.utils import get_head_dim, get_num_attn_heads, get_num_kv_heads
 from compressed_tensors.utils.helpers import deprecated
 from loguru import logger
@@ -194,8 +194,50 @@ def initialize_qparams(
         device = torch.device("cpu")
 
     if quantization_args.type == QuantizationType.CODEBOOK:
-        # Codebooks are currently disconnected from observers and produce their named
-        # qparams (weight_codebook, weight_scale, weight_packed) during compression.
+        # Allocate format-shaped qparam slots. LLMC observers fit and populate these;
+        # CT only defines their dtype and checkpoint shape.
+        if not is_lut_b_quantization(quantization_args):
+            raise ValueError(
+                "Codebook qparam initialization currently supports canonical LUT-B "
+                "arguments only"
+            )
+        block_n, block_k = quantization_args.block_structure
+        sub_block_n, sub_block_k = (
+            quantization_args.sub_block_structure or quantization_args.block_structure
+        )
+        rows, columns = observed_shape[-2:]
+        if rows % block_n or columns % block_k:
+            raise ValueError(
+                "LUT-B weight dimensions must be divisible by block_structure; "
+                f"got ({rows}, {columns}) and ({block_n}, {block_k})"
+            )
+        tile_shape = (rows // block_n, columns // block_k)
+        scale_count = (block_n // sub_block_n) * (block_k // sub_block_k)
+        scale_shape = tile_shape if scale_count == 1 else (*tile_shape, scale_count)
+        module.register_parameter(
+            f"{base_name}_codebook",
+            Parameter(
+                torch.zeros(
+                    *tile_shape,
+                    1 << quantization_args.num_bits,
+                    dtype=torch.float8_e4m3fn,
+                    device=device,
+                ),
+                requires_grad=False,
+            ),
+        )
+        module.register_parameter(
+            f"{base_name}_scale",
+            Parameter(
+                torch.full(
+                    scale_shape,
+                    0xFF,
+                    dtype=torch.uint8,
+                    device=device,
+                ),
+                requires_grad=False,
+            ),
+        )
         return
 
     # Skip all intialization for fully dynamic quantization

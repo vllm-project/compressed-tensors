@@ -6,15 +6,10 @@ from compressed_tensors.quantization.quant_args import (
     QuantizationArgs,
     QuantizationType,
 )
-from compressed_tensors.quantization.utils import (
-    calculate_lut_b_codebook,
-    dequantize_lut_b,
-    quantize_lut_b,
-)
+from compressed_tensors.quantization.utils import dequantize_lut_b, quantize_lut_b
 
 
 __all__ = [
-    "calculate_codebook",
     "codebook_dequantize",
     "codebook_quantize",
     "fake_codebook_quantize",
@@ -26,33 +21,6 @@ def _validate_codebook_args(args: QuantizationArgs) -> None:
         raise ValueError(
             "Codebook quantization requires args.type='codebook', " f"got {args.type}"
         )
-
-
-@torch.no_grad()
-def calculate_codebook(
-    weight: torch.Tensor,
-    args: QuantizationArgs,
-    *,
-    codebooks: torch.Tensor | None = None,
-    scales: torch.Tensor | None = None,
-    importance: torch.Tensor | None = None,
-    scale_fit_iterations: int | None = None,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Fit codebook quantization parameters for ``weight``.
-
-    This is the codebook counterpart to ``calculate_qparams``. Fitting options
-    belong here; quantize, dequantize and fake-quantize only consume the returned
-    codebooks and scales.
-    """
-    _validate_codebook_args(args)
-    return calculate_lut_b_codebook(
-        weight,
-        args,
-        codebooks,
-        scales,
-        importance=importance,
-        scale_fit_iterations=scale_fit_iterations,
-    )
 
 
 @torch.no_grad()

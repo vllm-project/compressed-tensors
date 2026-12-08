@@ -6,13 +6,11 @@ import torch
 import torch.nn.functional as F
 from compressed_tensors.compressors import LutBCompressor, ModelCompressor
 from compressed_tensors.compressors.base import compress_module, decompress_module
-from compressed_tensors.compressors.lut_b import base as lut_b_base
 from compressed_tensors.config import CompressionFormat
 from compressed_tensors.quantization import (
     QuantizationArgs,
     QuantizationScheme,
     QuantizationType,
-    calculate_codebook,
     initialize_module_for_quantization,
     preset_name_to_scheme,
 )
@@ -20,6 +18,19 @@ from compressed_tensors.quantization.utils import dequantize_lut_b, fake_quantiz
 from compressed_tensors.utils import get_direct_state_dict
 from pydantic import ValidationError
 from safetensors.torch import load_file, save_file
+
+
+def _set_lut_b_qparams(layer, scheme, codebooks=None):
+    block_n, block_k = scheme.weights.block_structure
+    tile_shape = (layer.weight.shape[-2] // block_n, layer.weight.shape[-1] // block_k)
+    codebook_shape = (*tile_shape, 1 << scheme.weights.num_bits)
+    if codebooks is None:
+        codebooks = torch.linspace(-1.0, 1.0, codebook_shape[-1]).to(
+            torch.float8_e4m3fn
+        )
+        codebooks = codebooks.expand(codebook_shape).contiguous()
+    layer.weight_codebook.data.copy_(codebooks)
+    layer.weight_scale.data.fill_(127)
 
 
 def test_lut_b_preset_and_format_inference():
@@ -31,7 +42,8 @@ def test_lut_b_preset_and_format_inference():
 
     assert scheme.weights.type == QuantizationType.CODEBOOK
     assert scheme.weights.block_structure == [8, 64]
-    assert not hasattr(layer, "weight_scale")
+    assert layer.weight_codebook.shape == (1, 1, 8)
+    assert layer.weight_scale.shape == (1, 1)
     assert not hasattr(layer, "weight_zero_point")
     assert compressor.quantization_config.format == CompressionFormat.lut_b
 
@@ -41,13 +53,8 @@ def test_lut_b_qdq_linear_forward():
     layer = torch.nn.Linear(64, 8, bias=False, dtype=torch.bfloat16)
     scheme = preset_name_to_scheme("LUTB", ["Linear"])
     initialize_module_for_quantization(layer, scheme)
-    codebooks, scales = calculate_codebook(layer.weight, scheme.weights)
-    layer.register_parameter(
-        "weight_codebook", torch.nn.Parameter(codebooks, requires_grad=False)
-    )
-    layer.register_parameter(
-        "weight_scale", torch.nn.Parameter(scales, requires_grad=False)
-    )
+    _set_lut_b_qparams(layer, scheme)
+    codebooks, scales = layer.weight_codebook, layer.weight_scale
     inputs = torch.randn(3, 64, dtype=torch.bfloat16)
 
     output = layer(inputs)
@@ -62,17 +69,9 @@ def test_lut_b_qdq_linear_forward_uses_precomputed_codebook():
     layer = torch.nn.Linear(64, 8, bias=False)
     scheme = preset_name_to_scheme("LUTB", ["Linear"])
     initialize_module_for_quantization(layer, scheme)
-    codebooks = torch.linspace(-1.0, 1.0, 8).reshape(1, 1, 8)
-    codebooks, scales = calculate_codebook(
-        layer.weight, scheme.weights, codebooks=codebooks
-    )
-    layer.register_parameter(
-        "weight_codebook",
-        torch.nn.Parameter(codebooks, requires_grad=False),
-    )
-    layer.register_parameter(
-        "weight_scale", torch.nn.Parameter(scales, requires_grad=False)
-    )
+    codebooks = torch.linspace(-1.0, 1.0, 8).reshape(1, 1, 8).to(torch.float8_e4m3fn)
+    _set_lut_b_qparams(layer, scheme, codebooks)
+    codebooks, scales = layer.weight_codebook, layer.weight_scale
     inputs = torch.randn(2, 64)
 
     output = layer(inputs)
@@ -88,6 +87,7 @@ def test_lut_b_compressor_uses_canonical_checkpoint_tensors():
     layer = torch.nn.Linear(128, 16, bias=False, dtype=torch.bfloat16)
     scheme = preset_name_to_scheme("LUTB", ["Linear"])
     initialize_module_for_quantization(layer, scheme)
+    _set_lut_b_qparams(layer, scheme)
 
     compress_module(layer)
     state_dict = get_direct_state_dict(layer)
@@ -125,10 +125,7 @@ def test_lut_b_compressor_preserves_precomputed_codebook():
     scheme = preset_name_to_scheme("LUTB", ["Linear"])
     initialize_module_for_quantization(layer, scheme)
     codebooks = torch.linspace(-1.0, 1.0, 8).reshape(1, 1, 8)
-    layer.register_parameter(
-        "weight_codebook",
-        torch.nn.Parameter(codebooks, requires_grad=False),
-    )
+    _set_lut_b_qparams(layer, scheme, codebooks.to(torch.float8_e4m3fn))
 
     compress_module(layer)
 
@@ -136,35 +133,18 @@ def test_lut_b_compressor_preserves_precomputed_codebook():
     torch.testing.assert_close(layer.weight_codebook, expected)
 
 
-def test_lut_b_compressor_uses_weight_importance(monkeypatch):
-    torch.manual_seed(4)
+def test_lut_b_compressor_requires_precomputed_qparams():
     weight = torch.randn(8, 64)
-    importance = torch.ones(64)
-    importance[:16] = 100
     scheme = preset_name_to_scheme("LUTB", ["Linear"])
-
-    calculate_codebook_fn = lut_b_base.calculate_codebook
-    received_importance = []
-
-    def calculate_codebook_spy(*args, **kwargs):
-        received_importance.append(kwargs.get("importance"))
-        return calculate_codebook_fn(*args, **kwargs)
-
-    monkeypatch.setattr(lut_b_base, "calculate_codebook", calculate_codebook_spy)
-    LutBCompressor.compress({"weight": weight}, scheme)
-    weighted = LutBCompressor.compress(
-        {"weight": weight, "weight_importance": importance}, scheme
-    )
-
-    assert "weight_importance" not in weighted
-    assert received_importance[0] is None
-    torch.testing.assert_close(received_importance[1], importance)
+    with pytest.raises(ValueError, match="fit them in the quantization observer"):
+        LutBCompressor.compress({"weight": weight}, scheme)
 
 
 def test_lut_b_checkpoint_safetensors_round_trip(tmp_path):
     layer = torch.nn.Linear(64, 8, bias=False, dtype=torch.bfloat16)
     scheme = preset_name_to_scheme("LUTB", ["Linear"])
     initialize_module_for_quantization(layer, scheme)
+    _set_lut_b_qparams(layer, scheme)
     compress_module(layer)
     state_dict = {
         name: value

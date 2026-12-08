@@ -6,13 +6,10 @@ from compressed_tensors.compressors.base import BaseCompressor
 from compressed_tensors.config import CompressionFormat
 from compressed_tensors.quantization import (
     QuantizationScheme,
-    calculate_codebook,
     codebook_dequantize,
     codebook_quantize,
 )
-from compressed_tensors.quantization.utils import (
-    is_lut_b_quantization,
-)
+from compressed_tensors.quantization.utils import is_lut_b_quantization
 from compressed_tensors.utils import TensorStateDict
 
 
@@ -38,15 +35,16 @@ class LutBCompressor(BaseCompressor):
         weight = state_dict.pop("weight")
         codebooks = state_dict.pop("weight_codebook", None)
         scales = state_dict.pop("weight_scale", None)
-        importance = state_dict.pop("weight_importance", None)
-
-        codebooks, scales = calculate_codebook(
-            weight,
-            scheme.weights,
-            codebooks=codebooks,
-            scales=scales,
-            importance=importance,
-        )
+        if codebooks is None or scales is None:
+            raise ValueError(
+                "LUT-B compression requires fitted weight_codebook and weight_scale; "
+                "fit them in the quantization observer before compression"
+            )
+        if scales.device.type != "meta" and torch.any(scales == 0xFF):
+            raise ValueError(
+                "LUT-B weight_scale is uninitialized; fit it in the quantization "
+                "observer before compression"
+            )
         packed = codebook_quantize(weight, codebooks, scales, scheme.weights)
         state_dict["weight_packed"] = packed
         state_dict["weight_codebook"] = codebooks
