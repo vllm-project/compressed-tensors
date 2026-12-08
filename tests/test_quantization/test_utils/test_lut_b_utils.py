@@ -3,7 +3,7 @@
 
 import pytest
 import torch
-from compressed_tensors.quantization import QuantizationArgs, fake_codebook_quantize
+from compressed_tensors.quantization import QuantizationArgs, codebook_fake_quantize
 from compressed_tensors.quantization.quant_scheme import preset_name_to_scheme
 from compressed_tensors.quantization.utils import (
     dequantize_lut_b,
@@ -104,11 +104,11 @@ def test_lut_b_fused_expert_layout():
     assert reconstructed.shape == weight.shape
 
 
-def test_lut_b_fake_codebook_quantize_matches_low_level_qdq():
+def test_lut_b_codebook_fake_quantize_matches_low_level_qdq():
     weight = torch.randn(8, 64)
     args = preset_name_to_scheme("LUTB", ["Linear"]).weights
     codebooks, scales = _format_qparams(weight, args)
-    high_level = fake_codebook_quantize(weight, codebooks, scales, args)
+    high_level = codebook_fake_quantize(weight, codebooks, scales, args)
     low_level = fake_quantize_lut_b(weight, args, codebooks, scales)
     torch.testing.assert_close(high_level, low_level)
 

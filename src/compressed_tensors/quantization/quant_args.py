@@ -159,13 +159,11 @@ class DynamicType(str, Enum):
 
 class ActivationOrdering(Aliasable, str, Enum):
     """
-    Enum storing strategies for activation ordering during GPTQ calibration
+    Activation-ordering options used by GPTQ calibration.
 
-    Weight: Changes the way calibration occurs but doesn't change the quantization
-    format compared to no activation ordering (normal latency). Compared to Group,
-    it has lower latency and slightly worse accuracy. Compared to no activation
-    ordering during calibration it has slightly better accuracy. \n
-    Static: alias for Weight\n
+    ``WEIGHT`` orders columns by activation magnitude during calibration without
+    changing the checkpoint format. ``STATIC`` is an alias for ``WEIGHT``. The
+    former ``GROUP`` and ``DYNAMIC`` options are rejected by :class:`QuantizationArgs`.
     """
 
     WEIGHT = "weight"
@@ -190,7 +188,8 @@ class QuantizationArgs(BaseModel, use_enum_values=True):
     activations
 
     :param num_bits: quantization bit depth
-    :param type: representation to quantize to: int, float, or codebook
+    :param type: representation to quantize to: int, float, or a supported codebook
+        format (currently LUT-B)
     :param symmetric: whether or not quantization scale is symmetric about zero-point
     :param strategy: string id determining the scope of scale/zero-point to apply
     :param group_size: group length to use for the group strategy
@@ -199,16 +198,13 @@ class QuantizationArgs(BaseModel, use_enum_values=True):
     :param sub_block_structure: optional 2d sub-block nested inside block_structure.
         For LUT-B, one scale is stored per sub-block; when omitted, there is one scale
         per codebook block.
-    :param dynamic: set True to perform dynamic quantization - values will not be
-        calibrated during calibration phase, instead during inference new quantization
-        ranges will be observed with every sample. Defaults to False for static
-        quantization. Note that enabling dynamic quantization will change the default
-        observer to a memoryless one
-    :param actorder: activation ordering strategy for GPTQ calibration. Options are
-        GROUP (reorder by activation with g_idx mapping, higher accuracy but higher
-        latency -- removed 2026/08/27), WEIGHT (reorder columns by activation
-        magnitude during calibration only, normal
-        latency with slight accuracy improvement) or None (no activation ordering).
+    :param dynamic: whether quantization parameters are static (False) or computed at
+        runtime (True). ``local`` computes local parameters at runtime for supported
+        schemes. Defaults to False. Any observer selection or default is handled by
+        the higher-level quantization framework.
+    :param actorder: activation ordering strategy for GPTQ calibration: ``weight``
+        reorders columns by activation magnitude during calibration; ``None`` disables
+        activation ordering. The former ``group`` and ``dynamic`` options are removed.
     """
 
     num_bits: int = 8
@@ -232,16 +228,17 @@ class QuantizationArgs(BaseModel, use_enum_values=True):
     observer: str | None = Field(
         default=None,
         description=(
-            "Determines the method of computing quantization parameters, such as "
-            "scales, zero-points, or codebooks. Defaults to min-max when not using "
-            "dynamic quantization"
+            "Name of the observer selected by the higher-level quantization "
+            "framework to compute quantization parameters. Compressed-tensors stores "
+            "this metadata but does not implement or run observers."
         ),
     )
     observer_kwargs: dict[str, Any] = Field(
         default_factory=dict,
         description=(
-            "Optional kwargs passed directly to the observer constructor, excluding "
-            "quantization range or symmetry"
+            "Optional arguments for the observer selected by the higher-level "
+            "quantization framework. Compressed-tensors stores these values as "
+            "configuration metadata."
         ),
     )
 

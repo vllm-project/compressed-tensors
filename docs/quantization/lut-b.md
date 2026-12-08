@@ -4,8 +4,8 @@ title: LUT-B codebook quantization
 
 # LUT-B codebook quantization
 
-LUT-B represents each weight with a 3-bit index into an eight-entry E4M3 codebook,
-plus an E8M0 scale. The codebook contains normalized values shared by one weight
+LUT-B represents each weight with a 3-bit index into an eight-entry E4M3 codebook
+and an E8M0 scale. Each codebook contains normalized values shared by one weight
 tile. The scale granularity is part of the weight quantization scheme.
 
 ## Presets and scale layout
@@ -50,11 +50,11 @@ for batched weights.
 
 ## Fitting and using codebooks
 
-Compressed-tensors defines the LUT-B format, allocates format-shaped qparam
+Compressed-tensors defines the LUT-B format, allocates format-shaped parameter
 slots, and provides encode/decode operations. It does not fit codebooks or
-scales. LLM Compressor supplies the fitting observers: `codebook_mse` minimizes
-unweighted reconstruction error, while `codebook_imatrix` weights the error by
-input activation importance and requires calibration data. The selected
+scales. LLM Compressor supplies the fitting observers: `codebook_mse` fits for
+unweighted reconstruction error, while `codebook_imatrix` weights reconstruction
+error by input activation importance and requires calibration data. The selected
 observer populates `weight_codebook` and `weight_scale` before compression.
 
 Once codebooks and scales have been fitted by a higher-level quantization
@@ -72,10 +72,10 @@ packed = codebook_quantize(weight, codebooks, scales, args)
 reconstructed = codebook_dequantize(packed, codebooks, scales, args)
 ```
 
-`fake_codebook_quantize(weight, codebooks, scales, args)` performs encode and
+`codebook_fake_quantize(weight, codebooks, scales, args)` performs encode and
 decode and returns a tensor in the input dtype. The fitting algorithm and its
 iteration settings belong to the quantization framework, not the serialized
 format configuration.
 
 LUT-B describes the checkpoint representation. Inference requires a runtime
-that implements the `lut-b` format and the scale layout used by the checkpoint.
+that supports the `lut-b` format and the checkpoint's scale layout.

@@ -11,8 +11,8 @@ from compressed_tensors.quantization.utils import dequantize_lut_b, quantize_lut
 
 __all__ = [
     "codebook_dequantize",
+    "codebook_fake_quantize",
     "codebook_quantize",
-    "fake_codebook_quantize",
 ]
 
 
@@ -56,7 +56,7 @@ def codebook_dequantize(
 
 
 @torch.no_grad()
-def fake_codebook_quantize(
+def codebook_fake_quantize(
     weight: torch.Tensor,
     codebooks: torch.Tensor,
     scales: torch.Tensor,
