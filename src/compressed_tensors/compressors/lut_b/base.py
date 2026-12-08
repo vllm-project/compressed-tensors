@@ -33,8 +33,8 @@ class LutBCompressor(BaseCompressor):
         """Compress a weight to packed indices, E4M3 codebooks and E8M0 scales."""
         state_dict = state_dict.copy()
         weight = state_dict.pop("weight")
-        codebooks = state_dict.pop("weight_codebook", None)
-        scales = state_dict.pop("weight_scale", None)
+        codebooks = state_dict.get("weight_codebook")
+        scales = state_dict.get("weight_scale")
         if codebooks is None or scales is None:
             raise ValueError(
                 "LUT-B compression requires fitted weight_codebook and weight_scale; "
@@ -47,8 +47,6 @@ class LutBCompressor(BaseCompressor):
             )
         packed = codebook_quantize(weight, codebooks, scales, scheme.weights)
         state_dict["weight_packed"] = packed
-        state_dict["weight_codebook"] = codebooks
-        state_dict["weight_scale"] = scales
         state_dict = cls._remove_symmetric_zp(state_dict, scheme)
         return state_dict
 

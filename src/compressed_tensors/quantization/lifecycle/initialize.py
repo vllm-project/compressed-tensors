@@ -197,6 +197,10 @@ def initialize_qparams(
     if device == "disk":
         device = torch.device("cpu")
 
+    # Skip all initialization for fully dynamic quantization
+    if dynamic is True:
+        return
+
     if quantization_args.type == QuantizationType.CODEBOOK:
         # Allocate format-shaped qparam slots. LLMC observers fit and populate these;
         # CT only defines their dtype and checkpoint shape.
@@ -242,10 +246,6 @@ def initialize_qparams(
                 requires_grad=False,
             ),
         )
-        return
-
-    # Skip all intialization for fully dynamic quantization
-    if dynamic is True:
         return
 
     # 0. Create global scale for tensor-group quantization
