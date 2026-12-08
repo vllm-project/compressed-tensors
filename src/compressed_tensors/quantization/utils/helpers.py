@@ -67,6 +67,12 @@ def calculate_qparams(
     :return: tuple of the calculated scale(s) and zero point(s). For FP4, the calculated
         scale is of dtype FP8
     """
+    if quantization_args.type == QuantizationType.CODEBOOK:
+        raise ValueError(
+            "calculate_qparams supports affine quantization only; "
+            "use calculate_codebook for codebook formats"
+        )
+
     # based on the implementations for consuming quantized values,
     # 0.0 must always be representable within the quantized range
     min_vals = torch.min(min_vals, torch.zeros_like(min_vals))

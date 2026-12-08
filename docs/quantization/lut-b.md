@@ -100,6 +100,7 @@ same shape as the weight.
 import torch
 
 from compressed_tensors.quantization import (
+    calculate_codebook,
     codebook_dequantize,
     codebook_quantize,
     preset_name_to_scheme,
@@ -109,25 +110,26 @@ args = preset_name_to_scheme("LUTB", ["Linear"]).weights
 weight = torch.randn(128, 256, dtype=torch.bfloat16, device="cuda")
 importance = torch.ones(weight.shape[-1], device=weight.device)
 
-packed, codebooks, scales = codebook_quantize(
+codebooks, scales = calculate_codebook(
     weight,
     args,
     importance=importance,
 )
-reconstructed = codebook_dequantize(packed, codebooks, args, scales)
+packed = codebook_quantize(weight, codebooks, scales, args)
+reconstructed = codebook_dequantize(packed, codebooks, scales, args)
 ```
 
-`fake_codebook_quantize(weight, args, ...)` performs quantization followed by
-dequantization and returns a tensor in the input dtype. `codebook_quantize`,
-`codebook_dequantize`, and `fake_codebook_quantize` use the same codebook
-quantization arguments as the model quantization path.
+`calculate_codebook` is the codebook counterpart to `calculate_qparams`; it
+fits codebooks and scales. `codebook_quantize`, `codebook_dequantize`, and
+`fake_codebook_quantize` only consume already-fitted codebooks and scales.
+`fake_codebook_quantize(weight, codebooks, scales, args)` performs quantization
+followed by dequantization and returns a tensor in the input dtype.
 
 ## Scale fitting options
 
 Scale fitting controls belong to the quantization call, not `QuantizationArgs`,
 because they describe how to find a representation rather than the stored
-format. `codebook_quantize` and `fake_codebook_quantize` accept
-`scale_fit_iterations`:
+format. `calculate_codebook` accepts `scale_fit_iterations`:
 
 | Value | Behavior |
 | ---: | --- |
@@ -139,9 +141,11 @@ If omitted, the default is `0` for one scale per tile and `1` for multiple
 scales. Supplying `scales` fixes them during fitting; no scale search is run.
 The iteration setting is not serialized in the quantization configuration.
 
-The low-level `quantize_lut_b` and `fake_quantize_lut_b` helpers are also
-available from `compressed_tensors.quantization.utils` when working directly
-with the LUT-B storage representation.
+The low-level `calculate_lut_b_codebook`, `quantize_lut_b`,
+`dequantize_lut_b`, and `fake_quantize_lut_b` helpers are also available from
+`compressed_tensors.quantization.utils` when working directly with the LUT-B
+storage representation. The low-level quantize and fake-quantize helpers also
+require explicit codebooks and scales; only `calculate_lut_b_codebook` fits.
 
 LUT-B describes the checkpoint representation. Inference requires a runtime
 that implements the `lut-b` format and the scale layout used by the checkpoint.

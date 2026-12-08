@@ -3,7 +3,11 @@
 
 import pytest
 import torch
-from compressed_tensors.quantization import QuantizationArgs, fake_codebook_quantize
+from compressed_tensors.quantization import (
+    QuantizationArgs,
+    calculate_codebook,
+    fake_codebook_quantize,
+)
 from compressed_tensors.quantization.quant_scheme import preset_name_to_scheme
 from compressed_tensors.quantization.utils import (
     dequantize_lut_b,
@@ -12,7 +16,10 @@ from compressed_tensors.quantization.utils import (
     quantize_lut_b,
     unpack_lut_b_indices,
 )
-from compressed_tensors.quantization.utils.lut_b import LUT_B_E8M0_BIAS, _fit_codebooks
+from compressed_tensors.quantization.utils.lut_b import (
+    LUT_B_E8M0_BIAS,
+    _fit_codebooks,
+)
 from compressed_tensors.quantization.utils.lut_b_dp import _fit_lut_b_codebooks_dp_eager
 from compressed_tensors.utils.impl_backend import ImplBackend
 
@@ -55,12 +62,13 @@ def test_lut_b_canonical_layout_includes_per_tile_scale():
     packed = pack_lut_b_indices(indices, CANONICAL_ARGS)
     weight = dequantize_lut_b(packed, codebooks, CANONICAL_ARGS, dtype=torch.float32)
 
-    repacked, fitted_codebooks, fitted_scales = quantize_lut_b(
+    fitted_codebooks, fitted_scales = calculate_codebook(
         weight,
         CANONICAL_ARGS,
-        codebooks,
-        torch.full((1, 1), LUT_B_E8M0_BIAS, dtype=torch.uint8),
+        codebooks=codebooks,
+        scales=torch.full((1, 1), LUT_B_E8M0_BIAS, dtype=torch.uint8),
     )
+    repacked = quantize_lut_b(weight, CANONICAL_ARGS, fitted_codebooks, fitted_scales)
     reconstructed = dequantize_lut_b(
         repacked,
         fitted_codebooks,
@@ -77,11 +85,12 @@ def test_lut_b_canonical_layout_includes_per_tile_scale():
     torch.testing.assert_close(reconstructed, weight)
 
 
-def test_lut_b_qdq_fits_codebook_without_calibration():
+def test_lut_b_calculate_codebook_supports_uncalibrated_weights():
     torch.manual_seed(0)
     weight = torch.randn(8, 64, dtype=torch.float32)
 
-    reconstructed = fake_quantize_lut_b(weight, CANONICAL_ARGS)
+    codebooks, scales = calculate_codebook(weight, CANONICAL_ARGS)
+    reconstructed = fake_quantize_lut_b(weight, CANONICAL_ARGS, codebooks, scales)
 
     assert reconstructed.shape == weight.shape
     assert reconstructed.dtype == weight.dtype
@@ -134,9 +143,10 @@ def test_lut_b_quantize_accepts_per_column_importance():
     weight = torch.randn(16, 128)
     importance = torch.linspace(0.1, 4.0, 128)
 
-    packed, codebooks, scales = quantize_lut_b(
+    codebooks, scales = calculate_codebook(
         weight, CANONICAL_ARGS, importance=importance
     )
+    packed = quantize_lut_b(weight, CANONICAL_ARGS, codebooks, scales)
     reconstructed = dequantize_lut_b(
         packed, codebooks, CANONICAL_ARGS, scales, dtype=weight.dtype
     )
@@ -150,28 +160,37 @@ def test_lut_b_quantize_accepts_per_column_importance():
 def test_lut_b_rejects_invalid_importance():
     weight = torch.randn(8, 64)
     with pytest.raises(ValueError, match="importance must be non-negative"):
-        quantize_lut_b(weight, CANONICAL_ARGS, importance=-torch.ones(64))
+        calculate_codebook(weight, CANONICAL_ARGS, importance=-torch.ones(64))
     with pytest.raises(ValueError, match="importance must have shape"):
-        quantize_lut_b(weight, CANONICAL_ARGS, importance=torch.ones(63))
+        calculate_codebook(weight, CANONICAL_ARGS, importance=torch.ones(63))
 
 
 def test_lut_b_fused_expert_tensors_match_stacked_2d_results():
     torch.manual_seed(1)
     weight = torch.randn(3, 16, 128)
 
-    packed, codebooks, scales = quantize_lut_b(weight, CANONICAL_ARGS)
+    codebooks, scales = calculate_codebook(weight, CANONICAL_ARGS)
+    packed = quantize_lut_b(weight, CANONICAL_ARGS, codebooks, scales)
     reconstructed = dequantize_lut_b(
         packed, codebooks, CANONICAL_ARGS, scales, dtype=weight.dtype
     )
-    stacked = [quantize_lut_b(expert, CANONICAL_ARGS) for expert in weight]
+    stacked_qparams = [calculate_codebook(expert, CANONICAL_ARGS) for expert in weight]
+    stacked = [
+        quantize_lut_b(expert, CANONICAL_ARGS, expert_codebooks, expert_scales)
+        for expert, (expert_codebooks, expert_scales) in zip(weight, stacked_qparams)
+    ]
 
     assert packed.shape == (3, 2, 2, 192)
     assert codebooks.shape == (3, 2, 2, 8)
     assert scales.shape == (3, 2, 2)
     assert reconstructed.shape == weight.shape
-    torch.testing.assert_close(packed, torch.stack([item[0] for item in stacked]))
-    torch.testing.assert_close(codebooks, torch.stack([item[1] for item in stacked]))
-    torch.testing.assert_close(scales, torch.stack([item[2] for item in stacked]))
+    torch.testing.assert_close(packed, torch.stack(stacked))
+    torch.testing.assert_close(
+        codebooks, torch.stack([item[0] for item in stacked_qparams])
+    )
+    torch.testing.assert_close(
+        scales, torch.stack([item[1] for item in stacked_qparams])
+    )
 
 
 def test_lut_b_fake_codebook_quantize_matches_codebook_qdq():
@@ -179,9 +198,12 @@ def test_lut_b_fake_codebook_quantize_matches_codebook_qdq():
     weight = torch.randn(8, 64)
     args = preset_name_to_scheme("LUTB", ["Linear"]).weights
 
-    reconstructed = fake_codebook_quantize(weight, args)
+    codebooks, scales = calculate_codebook(weight, args)
+    reconstructed = fake_codebook_quantize(weight, codebooks, scales, args)
 
-    torch.testing.assert_close(reconstructed, fake_quantize_lut_b(weight, args))
+    torch.testing.assert_close(
+        reconstructed, fake_quantize_lut_b(weight, args, codebooks, scales)
+    )
 
 
 def test_lut_b_uses_supplied_calibrated_codebook():
@@ -191,12 +213,13 @@ def test_lut_b_uses_supplied_calibrated_codebook():
         dtype=torch.float32,
     )
 
-    packed, stored_codebooks, stored_scales = quantize_lut_b(
+    stored_codebooks, stored_scales = calculate_codebook(
         weight,
         CANONICAL_ARGS,
-        codebooks,
-        torch.full((1, 1), LUT_B_E8M0_BIAS, dtype=torch.uint8),
+        codebooks=codebooks,
+        scales=torch.full((1, 1), LUT_B_E8M0_BIAS, dtype=torch.uint8),
     )
+    packed = quantize_lut_b(weight, CANONICAL_ARGS, stored_codebooks, stored_scales)
     reconstructed = dequantize_lut_b(
         packed,
         stored_codebooks,
@@ -236,7 +259,7 @@ def test_lut_b_dequantization_preserves_codebook_order():
 @pytest.mark.parametrize("shape", [(7, 64), (8, 63), (8, 64, 1)])
 def test_lut_b_rejects_noncanonical_weight_shapes(shape):
     with pytest.raises(ValueError, match="LUT-B"):
-        quantize_lut_b(torch.empty(shape), CANONICAL_ARGS)
+        calculate_codebook(torch.empty(shape), CANONICAL_ARGS)
 
 
 @pytest.mark.parametrize(
@@ -258,7 +281,8 @@ def test_lut_b_round_trip_supports_programmable_geometry(block_n, block_k):
         block_n * row_tiles, block_k * column_tiles, dtype=torch.float32
     )
 
-    packed, codebooks, scales = quantize_lut_b(weight, args)
+    codebooks, scales = calculate_codebook(weight, args)
+    packed = quantize_lut_b(weight, args, codebooks, scales)
 
     codebook_size = 1 << num_bits
     packed_tile_bytes = block_n * block_k * num_bits // 8

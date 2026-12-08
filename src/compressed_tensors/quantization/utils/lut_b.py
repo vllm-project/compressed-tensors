@@ -26,6 +26,7 @@ from compressed_tensors.quantization.utils.lut_b_dp import fit_lut_b_codebooks_d
 
 
 __all__ = [
+    "calculate_lut_b_codebook",
     "dequantize_lut_b",
     "fake_quantize_lut_b",
     "is_lut_b_quantization",
@@ -540,7 +541,7 @@ def _prepare_codebooks(
 
 
 @torch.no_grad()
-def quantize_lut_b(
+def calculate_lut_b_codebook(
     weight: torch.Tensor,
     args: QuantizationArgs,
     codebooks: torch.Tensor | None = None,
@@ -549,8 +550,8 @@ def quantize_lut_b(
     importance: torch.Tensor | None = None,
     scale_fit_iterations: int | None = None,
     max_tiles_per_chunk: int = LUT_B_MAX_TILES_PER_CHUNK,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Create packed LUT-B indices, E4M3 codebooks and E8M0 scales.
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fit E4M3 LUT-B codebooks and E8M0 scales for ``weight``.
 
     ``sub_block_structure`` defines the sub-block granularity inside each
     codebook tile. With one scale per tile, LUT-B fits one DP codebook at the
@@ -569,7 +570,6 @@ def quantize_lut_b(
     """
     block_n, block_k = args.block_structure
     codebook_size = 1 << args.num_bits
-    packed_tile_bytes = block_n * block_k * args.num_bits // 8
     _, _, _, _, scale_count, _ = _lut_b_scale_geometry(args)
     scale_shape_tail = () if scale_count == 1 else (scale_count,)
     fit_iterations = _lut_b_scale_fit_iterations(args, scale_fit_iterations)
@@ -589,12 +589,6 @@ def quantize_lut_b(
         _validate_lut_b_scales(scales, tile_shape, weight.device, args)
 
     if weight.device.type == "meta":
-        packed = torch.empty(
-            *tile_shape,
-            packed_tile_bytes,
-            dtype=torch.uint8,
-            device=weight.device,
-        )
         if codebooks is None:
             codebooks = torch.empty(
                 *tile_shape,
@@ -609,14 +603,8 @@ def quantize_lut_b(
                 dtype=torch.uint8,
                 device=weight.device,
             )
-        return packed, codebooks, scales
+        return codebooks, scales
 
-    packed = torch.empty(
-        *tile_shape,
-        packed_tile_bytes,
-        dtype=torch.uint8,
-        device=weight.device,
-    )
     fitted_codebooks = torch.empty(
         *tile_shape,
         codebook_size,
@@ -638,7 +626,6 @@ def quantize_lut_b(
     flat_codebooks = (
         codebooks.reshape(-1, codebook_size) if codebooks is not None else None
     )
-    flat_packed = packed.reshape(-1, packed_tile_bytes)
     flat_fitted_codebooks = fitted_codebooks.reshape(-1, codebook_size)
     flat_fitted_scales = fitted_scales.reshape(-1, scale_count)
     flat_supplied_scales = (
@@ -699,12 +686,64 @@ def quantize_lut_b(
                 torch.uint8
             )
 
-        values = _normalize_lut_b_tiles(raw_values, exponents, args)
-        indices = _assign_indices(values, centers.to(torch.float32)).to(torch.uint8)
-        flat_packed[start:end] = pack_lut_b_indices(indices, args)
         flat_fitted_codebooks[start:end] = centers
 
-    return packed, fitted_codebooks, fitted_scales
+    return fitted_codebooks, fitted_scales
+
+
+@torch.no_grad()
+def quantize_lut_b(
+    weight: torch.Tensor,
+    args: QuantizationArgs,
+    codebooks: torch.Tensor,
+    scales: torch.Tensor,
+    *,
+    max_tiles_per_chunk: int = LUT_B_MAX_TILES_PER_CHUNK,
+) -> torch.Tensor:
+    """Encode ``weight`` using already-fitted LUT-B codebooks and scales."""
+    block_n, block_k = args.block_structure
+    packed_tile_bytes = block_n * block_k * args.num_bits // 8
+    _, _, _, _, scale_count, _ = _lut_b_scale_geometry(args)
+    leading_shape, rows, columns = _validate_weight(weight, args)
+    row_tiles = rows // block_n
+    column_tiles = columns // block_k
+    tile_shape = (*leading_shape, row_tiles, column_tiles)
+
+    if max_tiles_per_chunk <= 0:
+        raise ValueError("max_tiles_per_chunk must be positive")
+    if codebooks.device != weight.device:
+        raise ValueError("LUT-B weight and codebooks must be on the same device")
+    if codebooks.dtype != torch.float8_e4m3fn:
+        raise ValueError(
+            f"LUT-B codebooks must use float8_e4m3fn, got {codebooks.dtype}"
+        )
+    _validate_codebook_shape(codebooks, tile_shape, args)
+    _validate_lut_b_scales(scales, tile_shape, weight.device, args)
+
+    packed = torch.empty(
+        *tile_shape,
+        packed_tile_bytes,
+        dtype=torch.uint8,
+        device=weight.device,
+    )
+    if weight.device.type == "meta":
+        return packed
+
+    tiles = _weight_to_tiles(weight, args)
+    flat_codebooks = codebooks.reshape(-1, 1 << args.num_bits)
+    flat_scales = scales.reshape(-1, scale_count).to(torch.int32)
+    flat_packed = packed.reshape(-1, packed_tile_bytes)
+
+    for start in range(0, tiles.shape[0], max_tiles_per_chunk):
+        end = min(start + max_tiles_per_chunk, tiles.shape[0])
+        raw_values = tiles[start:end].to(torch.float32)
+        exponents = flat_scales[start:end] - LUT_B_E8M0_BIAS
+        values = _normalize_lut_b_tiles(raw_values, exponents, args)
+        centers = flat_codebooks[start:end].to(torch.float32)
+        indices = _assign_indices(values, centers).to(torch.uint8)
+        flat_packed[start:end] = pack_lut_b_indices(indices, args)
+
+    return packed
 
 
 @torch.no_grad()
@@ -799,21 +838,11 @@ def dequantize_lut_b(
 def fake_quantize_lut_b(
     weight: torch.Tensor,
     args: QuantizationArgs,
-    codebooks: torch.Tensor | None = None,
-    scales: torch.Tensor | None = None,
-    *,
-    importance: torch.Tensor | None = None,
-    scale_fit_iterations: int | None = None,
+    codebooks: torch.Tensor,
+    scales: torch.Tensor,
 ) -> torch.Tensor:
-    """Quantize and dequantize a weight through the canonical LUT-B format."""
-    packed, fitted_codebooks, fitted_scales = quantize_lut_b(
-        weight,
-        args,
-        codebooks,
-        scales,
-        importance=importance,
-        scale_fit_iterations=scale_fit_iterations,
-    )
+    """Fake-quantize using already-fitted LUT-B codebooks and scales."""
+    packed = quantize_lut_b(weight, args, codebooks, scales)
     return dequantize_lut_b(
-        packed, fitted_codebooks, args, fitted_scales, dtype=weight.dtype
+        packed, codebooks, args, scales, dtype=weight.dtype
     )

@@ -295,11 +295,18 @@ def forward_quantize(
     if args.type == QuantizationType.CODEBOOK:
         if base_name != "weight":
             raise ValueError("Codebook quantization is only supported for weights")
+        codebooks = getattr(module, "weight_codebook", None)
+        scales = getattr(module, "weight_scale", None)
+        if codebooks is None or scales is None:
+            raise ValueError(
+                "Codebook qparams are not initialized; call calculate_codebook "
+                "and attach weight_codebook and weight_scale before fake quantization"
+            )
         return fake_codebook_quantize(
             value,
+            codebooks,
+            scales,
             args,
-            getattr(module, "weight_codebook", None),
-            getattr(module, "weight_scale", None),
         )
     global_scale = getattr(module, f"{base_name}_global_scale", None)
 

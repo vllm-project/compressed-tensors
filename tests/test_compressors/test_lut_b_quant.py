@@ -12,6 +12,7 @@ from compressed_tensors.quantization import (
     QuantizationArgs,
     QuantizationScheme,
     QuantizationType,
+    calculate_codebook,
     initialize_module_for_quantization,
     preset_name_to_scheme,
 )
@@ -40,10 +41,19 @@ def test_lut_b_qdq_linear_forward():
     layer = torch.nn.Linear(64, 8, bias=False, dtype=torch.bfloat16)
     scheme = preset_name_to_scheme("LUTB", ["Linear"])
     initialize_module_for_quantization(layer, scheme)
+    codebooks, scales = calculate_codebook(layer.weight, scheme.weights)
+    layer.register_parameter(
+        "weight_codebook", torch.nn.Parameter(codebooks, requires_grad=False)
+    )
+    layer.register_parameter(
+        "weight_scale", torch.nn.Parameter(scales, requires_grad=False)
+    )
     inputs = torch.randn(3, 64, dtype=torch.bfloat16)
 
     output = layer(inputs)
-    expected_weight = fake_quantize_lut_b(layer.weight, scheme.weights)
+    expected_weight = fake_quantize_lut_b(
+        layer.weight, scheme.weights, codebooks, scales
+    )
 
     torch.testing.assert_close(output, F.linear(inputs, expected_weight))
 
@@ -53,14 +63,22 @@ def test_lut_b_qdq_linear_forward_uses_precomputed_codebook():
     scheme = preset_name_to_scheme("LUTB", ["Linear"])
     initialize_module_for_quantization(layer, scheme)
     codebooks = torch.linspace(-1.0, 1.0, 8).reshape(1, 1, 8)
+    codebooks, scales = calculate_codebook(
+        layer.weight, scheme.weights, codebooks=codebooks
+    )
     layer.register_parameter(
         "weight_codebook",
         torch.nn.Parameter(codebooks, requires_grad=False),
     )
+    layer.register_parameter(
+        "weight_scale", torch.nn.Parameter(scales, requires_grad=False)
+    )
     inputs = torch.randn(2, 64)
 
     output = layer(inputs)
-    expected_weight = fake_quantize_lut_b(layer.weight, scheme.weights, codebooks)
+    expected_weight = fake_quantize_lut_b(
+        layer.weight, scheme.weights, codebooks, scales
+    )
 
     torch.testing.assert_close(output, F.linear(inputs, expected_weight))
 
@@ -125,14 +143,14 @@ def test_lut_b_compressor_uses_weight_importance(monkeypatch):
     importance[:16] = 100
     scheme = preset_name_to_scheme("LUTB", ["Linear"])
 
-    quantize_lut_b = lut_b_base.quantize_lut_b
+    calculate_codebook_fn = lut_b_base.calculate_codebook
     received_importance = []
 
-    def quantize_lut_b_spy(*args, **kwargs):
+    def calculate_codebook_spy(*args, **kwargs):
         received_importance.append(kwargs.get("importance"))
-        return quantize_lut_b(*args, **kwargs)
+        return calculate_codebook_fn(*args, **kwargs)
 
-    monkeypatch.setattr(lut_b_base, "quantize_lut_b", quantize_lut_b_spy)
+    monkeypatch.setattr(lut_b_base, "calculate_codebook", calculate_codebook_spy)
     LutBCompressor.compress({"weight": weight}, scheme)
     weighted = LutBCompressor.compress(
         {"weight": weight, "weight_importance": importance}, scheme

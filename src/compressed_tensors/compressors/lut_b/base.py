@@ -4,11 +4,14 @@
 import torch
 from compressed_tensors.compressors.base import BaseCompressor
 from compressed_tensors.config import CompressionFormat
-from compressed_tensors.quantization import QuantizationScheme
+from compressed_tensors.quantization import (
+    QuantizationScheme,
+    calculate_codebook,
+    codebook_dequantize,
+    codebook_quantize,
+)
 from compressed_tensors.quantization.utils import (
-    dequantize_lut_b,
     is_lut_b_quantization,
-    quantize_lut_b,
 )
 from compressed_tensors.utils import TensorStateDict
 
@@ -37,9 +40,14 @@ class LutBCompressor(BaseCompressor):
         scales = state_dict.pop("weight_scale", None)
         importance = state_dict.pop("weight_importance", None)
 
-        packed, codebooks, scales = quantize_lut_b(
-            weight, scheme.weights, codebooks, scales, importance=importance
+        codebooks, scales = calculate_codebook(
+            weight,
+            scheme.weights,
+            codebooks=codebooks,
+            scales=scales,
+            importance=importance,
         )
+        packed = codebook_quantize(weight, codebooks, scales, scheme.weights)
         state_dict["weight_packed"] = packed
         state_dict["weight_codebook"] = codebooks
         state_dict["weight_scale"] = scales
@@ -57,11 +65,11 @@ class LutBCompressor(BaseCompressor):
         packed = state_dict.pop("weight_packed")
         codebooks = state_dict["weight_codebook"]
         scales = state_dict.get("weight_scale")
-        state_dict["weight"] = dequantize_lut_b(
+        state_dict["weight"] = codebook_dequantize(
             packed,
             codebooks,
-            scheme.weights,
             scales,
+            scheme.weights,
             dtype=torch.bfloat16,
         )
         return state_dict
