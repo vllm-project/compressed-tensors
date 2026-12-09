@@ -82,13 +82,18 @@ def test_modelopt_nvfp4_converter_process():
 def test_modelopt_nvfp4_converter_get_dependencies():
     """
     Test that get_dependencies ties each targeted module's weight_scale to its
-    weight, so both are loaded by the same job.
+    weight and other qparams, so they are loaded by the same job.
     """
     converter = ModelOptNvfp4Converter(targets=[r"re:.*down_proj$"])
 
-    # Targeted layer: the weight is a dependency of its weight_scale
+    # Targeted layer: the weight and other qparams are dependencies of its
+    # weight_scale
     deps = converter.get_dependencies("model.layer0.mlp.down_proj.weight_scale")
-    assert deps == {"model.layer0.mlp.down_proj.weight"}
+    assert deps == {
+        "model.layer0.mlp.down_proj.input_scale",
+        "model.layer0.mlp.down_proj.weight",
+        "model.layer0.mlp.down_proj.weight_scale_2",
+    }
 
     # Non-targeted layer should have no dependencies
     deps = converter.get_dependencies("model.layer0.mlp.up_proj.weight_scale")
@@ -111,7 +116,11 @@ def test_modelopt_nvfp4_converter_get_dependencies_all_modules(targets):
     converter = ModelOptNvfp4Converter(targets=targets, ignore=["lm_head"])
     module = "model.layers.0.mlp.down_proj"
 
-    assert converter.get_dependencies(f"{module}.weight_scale") == {f"{module}.weight"}
+    assert converter.get_dependencies(f"{module}.weight_scale") == {
+        f"{module}.input_scale",
+        f"{module}.weight",
+        f"{module}.weight_scale_2",
+    }
     assert converter.get_dependencies("model.embed_tokens.weight") == set()
     assert converter.get_dependencies("lm_head.weight_scale") == set()
 

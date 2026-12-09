@@ -869,8 +869,21 @@ class ModelOptConverter(Converter):
         return tensors
 
     def get_dependencies(self, weight_name: str) -> set[str]:
+        """
+        Keep each quantized module's ``weight`` and qparams in the same job as
+        its ``weight_scale``, so ``validate`` can match them even when the
+        checkpoint stores them in different shards.
+
+        Only modules that are quantized in the checkpoint carry a
+        ``weight_scale``, so the scale is the primary tensor and the weight
+        and other qparams are its dependencies. Keying on the weight instead
+        would give unquantized weights (embeddings, lm_head, routers)
+        dependencies that do not exist whenever targets are empty or
+        ``"Linear"``, and ``convert_checkpoint`` would fail with
+        ``Dependency weight ... not found in weight map``.
+        """
         module_name, _, param_name = weight_name.rpartition(".")
-        if param_name != "weight":
+        if param_name != "weight_scale":
             return set()
 
         assignment = self._assignment_for(module_name)
@@ -879,7 +892,11 @@ class ModelOptConverter(Converter):
 
         algo, _ = assignment
         spec = _ALGOS[algo]
-        deps = {f"{module_name}.{param}" for param in spec.param_names}
+        deps = {f"{module_name}.weight"} | {
+            f"{module_name}.{param}"
+            for param in spec.param_names
+            if param != "weight_scale"
+        }
 
         # kv cache scales are deliberately not declared as dependencies: they
         # never require their module's weight for conversion (only a dtype
