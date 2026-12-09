@@ -5,6 +5,7 @@ import logging
 
 import torch
 from compressed_tensors.quantization.lifecycle.forward import quantize
+from compressed_tensors.quantization.quant_args import QuantizationType
 from compressed_tensors.quantization.quant_config import QuantizationStatus
 from torch.nn import Module
 
@@ -34,6 +35,12 @@ def compress_quantized_weights(module: Module):
     if status is QuantizationStatus.COMPRESSED:
         # module is already compressed, nothing to do
         return
+
+    if scheme.weights.type == QuantizationType.CODEBOOK:
+        raise ValueError(
+            "Codebook weights use a packed representation and cannot be compressed "
+            "by compress_quantized_weights; use the format compressor instead"
+        )
 
     weight = getattr(module, "weight", None)
     scale = getattr(module, "weight_scale", None)

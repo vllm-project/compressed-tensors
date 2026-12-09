@@ -31,5 +31,6 @@ This allows developers and researchers to easily experiment with composing diffe
 ## Next steps
 
 * [Getting Started](getting-started/install.md) — install `compressed-tensors` and compress your first model
+* [LUT-B codebook quantization](quantization/lut-b.md) — configure LUT-B presets and scale layouts, and use them with LLM Compressor's codebook fitting observers
 * [API Reference](api/index.md) — auto-generated reference for every public module
 * Browse [`examples/`](https://github.com/vllm-project/compressed-tensors/tree/main/examples) on GitHub for calibrated quantization and checkpoint conversion walkthroughs

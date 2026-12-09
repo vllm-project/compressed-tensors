@@ -8,6 +8,7 @@ import torch
 from compressed_tensors.utils import Aliasable
 from compressed_tensors.utils.type import TorchDtype
 from pydantic import (
+    AliasChoices,
     BaseModel,
     ConfigDict,
     Field,
@@ -123,6 +124,7 @@ class QuantizationType(str, Enum):
 
     INT = "int"
     FLOAT = "float"
+    CODEBOOK = "codebook"
 
 
 class QuantizationStrategy(str, Enum):
@@ -157,13 +159,11 @@ class DynamicType(str, Enum):
 
 class ActivationOrdering(Aliasable, str, Enum):
     """
-    Enum storing strategies for activation ordering during GPTQ calibration
+    Activation-ordering options used by GPTQ calibration.
 
-    Weight: Changes the way calibration occurs but doesn't change the quantization
-    format compared to no activation ordering (normal latency). Compared to Group,
-    it has lower latency and slightly worse accuracy. Compared to no activation
-    ordering during calibration it has slightly better accuracy. \n
-    Static: alias for Weight\n
+    ``WEIGHT`` orders columns by activation magnitude during calibration without
+    changing the checkpoint format. ``STATIC`` is an alias for ``WEIGHT``. The
+    former ``GROUP`` and ``DYNAMIC`` options are rejected by :class:`QuantizationArgs`.
     """
 
     WEIGHT = "weight"
@@ -188,22 +188,23 @@ class QuantizationArgs(BaseModel, use_enum_values=True):
     activations
 
     :param num_bits: quantization bit depth
-    :param type: dtype to quantize to, either int or float
+    :param type: representation to quantize to: int, float, or a supported codebook
+        format (currently LUT-B)
     :param symmetric: whether or not quantization scale is symmetric about zero-point
     :param strategy: string id determining the scope of scale/zero-point to apply
     :param group_size: group length to use for the group strategy
     :param block_structure: 2d block structure to use for the block strategy; must be
         a list of two ints [rows, cols] like [128, 128].
-    :param dynamic: set True to perform dynamic quantization - values will not be
-        calibrated during calibration phase, instead during inference new quantization
-        ranges will be observed with every sample. Defaults to False for static
-        quantization. Note that enabling dynamic quantization will change the default
-        observer to a memoryless one
-    :param actorder: activation ordering strategy for GPTQ calibration. Options are
-        GROUP (reorder by activation with g_idx mapping, higher accuracy but higher
-        latency -- removed 2026/08/27), WEIGHT (reorder columns by activation
-        magnitude during calibration only, normal
-        latency with slight accuracy improvement) or None (no activation ordering).
+    :param sub_block_structure: optional 2d sub-block nested inside block_structure.
+        For LUT-B, one scale is stored per sub-block; when omitted, there is one scale
+        per codebook block.
+    :param dynamic: whether quantization parameters are static (False) or computed at
+        runtime (True). ``local`` computes local parameters at runtime for supported
+        schemes. Defaults to False. Any observer selection or default is handled by
+        the higher-level quantization framework.
+    :param actorder: activation ordering strategy for GPTQ calibration: ``weight``
+        reorders columns by activation magnitude during calibration; ``None`` disables
+        activation ordering. The former ``group`` and ``dynamic`` options are removed.
     """
 
     num_bits: int = 8
@@ -212,6 +213,14 @@ class QuantizationArgs(BaseModel, use_enum_values=True):
     group_size: int | None = None
     strategy: QuantizationStrategy | None = None
     block_structure: list[int] | None = None
+    sub_block_structure: list[int] | None = Field(
+        default=None,
+        description=(
+            "2d sub-block [rows, cols] nested inside block_structure; LUT-B stores "
+            "one scale per sub-block."
+        ),
+        validation_alias=AliasChoices("sub_block_structure", "scale_block_structure"),
+    )
     dynamic: DynamicType | bool = False
     actorder: ActivationOrdering | bool | None = None
     scale_dtype: TorchDtype | None = None
@@ -219,15 +228,17 @@ class QuantizationArgs(BaseModel, use_enum_values=True):
     observer: str | None = Field(
         default=None,
         description=(
-            "Determines the method of computing quantization parameters (scales and "
-            "zero-points). Defaults to min-max when not using dynamic quantization"
+            "Name of the observer selected by the higher-level quantization "
+            "framework to compute quantization parameters. Compressed-tensors stores "
+            "this metadata but does not implement or run observers."
         ),
     )
     observer_kwargs: dict[str, Any] = Field(
         default_factory=dict,
         description=(
-            "optional dict of kwargs to be passed directly to torch quantization "
-            "Observers constructor excluding quantization range or symmetry"
+            "Optional arguments for the observer selected by the higher-level "
+            "quantization framework. Compressed-tensors stores these values as "
+            "configuration metadata."
         ),
     )
 
@@ -242,7 +253,12 @@ class QuantizationArgs(BaseModel, use_enum_values=True):
         data = handler(self)
 
         # Omit fields that are None when not explicitly user-specified
-        for field in ("actorder", "block_structure", "scale_dtype"):
+        for field in (
+            "actorder",
+            "block_structure",
+            "sub_block_structure",
+            "scale_dtype",
+        ):
             if data.get(field) is None:
                 data.pop(field, None)
 
@@ -302,6 +318,32 @@ class QuantizationArgs(BaseModel, use_enum_values=True):
             return list(value)
         raise error
 
+    @field_validator("sub_block_structure", mode="before")
+    def validate_sub_block_structure(cls, value) -> list[int] | None:
+        if value is None:
+            return value
+
+        error = ValueError(
+            f"Invalid sub_block_structure '{value}'. Must be a list of positive "
+            "ints [rows, cols]."
+        )
+        if isinstance(value, str):
+            try:
+                value = [int(x) for x in value.split("x")]
+            except Exception:
+                raise error
+        if isinstance(value, (list, tuple)):
+            if (
+                len(value) != 2
+                or not all(
+                    isinstance(v, int) and not isinstance(v, bool) for v in value
+                )
+                or not all(v > 0 for v in value)
+            ):
+                raise error
+            return list(value)
+        raise error
+
     @field_validator("strategy", mode="before")
     def validate_strategy(cls, value) -> QuantizationStrategy | None:
         if isinstance(value, str):
@@ -345,6 +387,7 @@ class QuantizationArgs(BaseModel, use_enum_values=True):
         strategy = model.strategy
         group_size = model.group_size
         block_structure = model.block_structure
+        sub_block_structure = model.sub_block_structure
         # commenting for linting, what should we do with this?
         # actorder = model.actorder
         dynamic = model.dynamic
@@ -393,6 +436,8 @@ class QuantizationArgs(BaseModel, use_enum_values=True):
         if has_block_structure and not has_block_strategy:
             raise ValueError(f"Block structure requires block strategy\n{model}")
 
+        if sub_block_structure is not None and model.type != QuantizationType.CODEBOOK:
+            raise ValueError("sub_block_structure is only supported for LUT-B")
         # validate dynamic quantization
         if dynamic:
             supported_strategies = (
@@ -412,7 +457,11 @@ class QuantizationArgs(BaseModel, use_enum_values=True):
             ):
                 raise ValueError("local is only supported for strategy tensor_group")
 
-        if zp_dtype is None:
+        if model.type == QuantizationType.CODEBOOK:
+            if not model.symmetric:
+                raise ValueError("Codebook quantization must be symmetric")
+            zp_dtype = None
+        elif zp_dtype is None:
             if model.num_bits in (4, 6) and model.type == QuantizationType.FLOAT:
                 zp_dtype = FP8_E4M3_DATA.dtype
             else:
@@ -443,10 +492,33 @@ class QuantizationArgs(BaseModel, use_enum_values=True):
                 return torch.int16
             else:
                 return torch.int32
+        elif self.type == QuantizationType.CODEBOOK:
+            if self.num_bits == 3:
+                return torch.uint8
+            else:
+                raise NotImplementedError("Only num_bits in (3) are supported")
         else:
             raise ValueError(f"Invalid quantization type {self.type}")
 
     model_config = ConfigDict(extra="forbid")
+
+
+def _clamp_to_range(
+    tensor: torch.Tensor, low: float | int, high: float | int
+) -> torch.Tensor:
+    """
+    Clamps ``tensor`` to ``[low, high]``, skipping any bound that lies outside
+    the range of ``tensor.dtype``. Such a bound cannot clip a finite value, and
+    passing it to ``torch.clamp`` raises an overflow error on CPU (for example a
+    float32 bound on a bfloat16 tensor).
+    """
+    if torch.is_floating_point(tensor):
+        tensor_info = torch.finfo(tensor.dtype)
+        low = low if low >= tensor_info.min else None
+        high = high if high <= tensor_info.max else None
+        if low is None and high is None:
+            return tensor
+    return torch.clamp(tensor, low, high)
 
 
 def round_to_quantized_type_dtype(
@@ -467,10 +539,12 @@ def round_to_quantized_type_dtype(
     original_dtype = tensor.dtype
     if torch.is_floating_point(torch.tensor([], dtype=dtype)):
         finfo = torch.finfo(dtype)
-        rounded = torch.clamp(tensor, finfo.min, finfo.max).to(dtype)
+        clamped = _clamp_to_range(tensor, finfo.min, finfo.max)
+        rounded = clamped.to(dtype)
     else:
         iinfo = torch.iinfo(dtype)
-        rounded = torch.round(torch.clamp(tensor, iinfo.min, iinfo.max)).to(dtype)
+        clamped = _clamp_to_range(tensor, iinfo.min, iinfo.max)
+        rounded = torch.round(clamped).to(dtype)
 
     if cast_to_original_dtype:
         return rounded.to(original_dtype)

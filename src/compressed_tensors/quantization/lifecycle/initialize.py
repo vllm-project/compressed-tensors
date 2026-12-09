@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-import inspect
 import math
 
 import torch
@@ -10,6 +9,7 @@ from compressed_tensors.modeling import (
     KV_CACHE_ATTR,
     QuantizedAttentionImpl,
     QuantizedKVCache,
+    get_kv_cache_kwarg_name,
 )
 from compressed_tensors.offload import (
     disable_onloading,
@@ -23,9 +23,10 @@ from compressed_tensors.quantization import (
     QuantizationScheme,
     QuantizationStatus,
     QuantizationStrategy,
+    QuantizationType,
 )
 from compressed_tensors.quantization.lifecycle.forward import set_forward_quantized
-from compressed_tensors.quantization.utils import strategy_cdiv
+from compressed_tensors.quantization.utils import is_lut_b_quantization, strategy_cdiv
 from compressed_tensors.utils import get_head_dim, get_num_attn_heads, get_num_kv_heads
 from compressed_tensors.utils.helpers import deprecated
 from loguru import logger
@@ -58,13 +59,14 @@ def initialize_module_for_quantization(
     force_zero_point: bool = True,
 ):
     """
-    Attaches appropriate scales, zero points, and observers to a layer
-    given its target quantization scheme.
+    Initializes the quantization-parameter tensors for a layer's scheme and installs
+    its quantized forward path. Calibration observers are managed by the higher-level
+    quantization framework, not attached here.
 
-    Previously initialized scales and zero points will be removed from
-    module if they no longer apply to the scheme
+    Previously initialized quantization parameters that no longer apply to the scheme
+    are removed from the module.
 
-    :param module: module to set for calibration
+    :param module: module to initialize for quantization
     :param scheme: scheme to use for quantization. if None is provided,
         will attempt to use scheme stored in the module under `quantization_scheme`,
         if not provided, the layer will be skipped
@@ -153,7 +155,7 @@ def is_cached_attention_module(module: Module) -> bool:
             return False
 
     try:
-        parameters = inspect.signature(module.forward).parameters
+        return get_kv_cache_kwarg_name(module) is not None
     except (TypeError, ValueError):
         logger.warning(
             "Unable to inspect an attention module's forward signature; "
@@ -161,8 +163,6 @@ def is_cached_attention_module(module: Module) -> bool:
             log_once=True,
         )
         return False
-
-    return "past_key_value" in parameters or "past_key_values" in parameters
 
 
 def initialize_qparams(
@@ -174,18 +174,21 @@ def initialize_qparams(
     force_zero_point: bool = True,
 ):
     """
-    Initialize quantization parameters for a given basename according to the passed
-    quantization args. The shape and dtype of the observed weight/activation must also
-    be provided.
+    Allocate quantization-parameter tensors for a given basename according to the
+    passed quantization args. The shape and dtype of the weight or activation must also
+    be provided. This function initializes storage; it does not fit static parameters.
 
-    Scales will always be initialized. Global scales are initialized depending on args.
-    Zero points will be initialized if not symmetric or if `force_zero_point` is True.
+    Static affine schemes receive scale and, when applicable, zero-point storage.
+    Dynamic affine schemes may skip some or all parameter storage. LUT-B receives
+    placeholder codebook and scale tensors; its scale tensor uses the reserved 0xFF
+    byte until populated. A higher-level codebook observer must fit and populate both
+    tensors before quantization or compression.
 
     :param module: module to register qparams to
     :param base_name: base name of qparams, for example "input", "weight", "k", "v"
     :param quantization_args: arguments for quantization
     :param observed_shape: last (right-most) known dimensions of the observed weight/act
-    :param observed_dtype: dtype of the observed weight/actt
+    :param observed_dtype: dtype of the weight or activation
     :param force_zero_point: force the zero_point parameter to be initialized
     """
     strategy = quantization_args.strategy
@@ -194,8 +197,55 @@ def initialize_qparams(
     if device == "disk":
         device = torch.device("cpu")
 
-    # Skip all intialization for fully dynamic quantization
+    # Skip all initialization for fully dynamic quantization
     if dynamic is True:
+        return
+
+    if quantization_args.type == QuantizationType.CODEBOOK:
+        # Allocate format-shaped qparam slots. LLMC observers fit and populate these;
+        # CT only defines their dtype and checkpoint shape.
+        if not is_lut_b_quantization(quantization_args):
+            raise ValueError(
+                "Codebook qparam initialization currently supports canonical LUT-B "
+                "arguments only"
+            )
+        block_n, block_k = quantization_args.block_structure
+        sub_block_n, sub_block_k = (
+            quantization_args.sub_block_structure or quantization_args.block_structure
+        )
+        rows, columns = observed_shape[-2:]
+        if rows % block_n or columns % block_k:
+            raise ValueError(
+                "LUT-B weight dimensions must be divisible by block_structure; "
+                f"got ({rows}, {columns}) and ({block_n}, {block_k})"
+            )
+        tile_shape = (rows // block_n, columns // block_k)
+        scale_count = (block_n // sub_block_n) * (block_k // sub_block_k)
+        scale_shape = tile_shape if scale_count == 1 else (*tile_shape, scale_count)
+        module.register_parameter(
+            f"{base_name}_codebook",
+            Parameter(
+                torch.zeros(
+                    *tile_shape,
+                    1 << quantization_args.num_bits,
+                    dtype=torch.float8_e4m3fn,
+                    device=device,
+                ),
+                requires_grad=False,
+            ),
+        )
+        module.register_parameter(
+            f"{base_name}_scale",
+            Parameter(
+                torch.full(
+                    scale_shape,
+                    0xFF,
+                    dtype=torch.uint8,
+                    device=device,
+                ),
+                requires_grad=False,
+            ),
+        )
         return
 
     # 0. Create global scale for tensor-group quantization
@@ -286,7 +336,7 @@ def initialize_qparams(
 def initialize_attn_qparams(
     module: Module, scheme: QuantizationScheme, force_zero_point: bool
 ):
-    """Initlaize k_scale, v_scale for self_attn"""
+    """Initialize attention qparams for the configured query and KV projections."""
 
     impl: QuantizedAttentionImpl | None = getattr(module, IMPL_ATTR, None)
     kv_cache: QuantizedKVCache | None = getattr(module, KV_CACHE_ATTR, None)
