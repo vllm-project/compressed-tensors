@@ -120,9 +120,11 @@ class QuantizationStatus(str, Enum):
     """
     Enum storing the different states a quantized layer can be in
 
-    - Initialized: Quantization parameters are initialized to empty values
-    - Calibration: Quantization parameters are being calibrated, observers are attached
-    - Frozen: Quantization parameters are fully calibrated, observers are removed
+    - Initialized: Quantization parameter storage is initialized.
+    - Calibration: A higher-level quantization process is collecting calibration data
+      and fitting parameters; observer and calibration-algorithm management belongs to
+      that process.
+    - Frozen: Quantization parameters are fitted and fixed for subsequent use.
     - Compressed: All parameters are quantized to target dtype. If the weight param is
         no longer applicable (i.e. if "weight" has been converted to "weight_packed"),
         the weight param is pruned from the module.
