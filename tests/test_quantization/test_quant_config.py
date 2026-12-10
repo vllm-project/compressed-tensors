@@ -177,7 +177,7 @@ def test_map_to_checkpoint_names(model_id, hf_ignores, checkpoint_ignores):
     model structure and its ``_weight_conversions`` are needed.
     """
     model = AutoModelForImageTextToText.from_pretrained(
-        model_id, dtype=torch.float16, device_map="meta"
+        model_id, dtype=torch.float16, device_map="meta", use_kernels=False
     )
 
     result = _map_to_checkpoint_names(model, hf_ignores)
