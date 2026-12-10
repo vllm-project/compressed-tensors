@@ -9,6 +9,7 @@ from compressed_tensors.base import QUANTIZATION_CONFIG_NAME
 from compressed_tensors.utils.safetensors_load import (
     _fetch_and_save_prefix_tensors,
     find_config_path,
+    find_safetensors_index,
     load_safetensor_index_data,
 )
 from loguru import logger
@@ -95,18 +96,19 @@ def save_mtp_tensors_to_checkpoint(
     new_tensors = [key for key in mtp_tensors if key not in weight_map]
     weight_map.update({key: shard_name for key in mtp_tensors})
 
-    if (metadata := safetensor_index.get("metadata", None)) is not None:
-        if "total_parameters" in safetensor_index["metadata"]:
-            metadata["total_parameters"] += sum(
-                mtp_tensors[key].numel() for key in new_tensors
-            )
+    # totals are guaranteed to exist (values missing from the index are
+    # computed from the destination's own tensors) and total_size is measured
+    # in bytes, matching the byte size written by load_safetensor_index_data
+    metadata = safetensor_index["metadata"]
+    metadata["total_parameters"] += sum(mtp_tensors[key].numel() for key in new_tensors)
+    metadata["total_size"] += sum(mtp_tensors[key].nbytes for key in new_tensors)
 
-        if "total_size" in safetensor_index["metadata"]:
-            metadata["total_size"] += sum(
-                mtp_tensors[key].nbytes for key in new_tensors
-            )
-
-    with open(os.path.join(dest_dir, SAFE_WEIGHTS_INDEX_NAME), "w") as file:
+    # write the index back to the file it was loaded from, so that
+    # non-standard index names aren't left stale next to a new one
+    index_path = find_safetensors_index(dest_dir)
+    if index_path is None:
+        index_path = os.path.join(dest_dir, SAFE_WEIGHTS_INDEX_NAME)
+    with open(index_path, "w") as file:
         json.dump(safetensor_index, file, indent=2, sort_keys=True)
 
     # Update quantization_config.ignore in config.json so inference engines

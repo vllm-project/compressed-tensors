@@ -80,10 +80,38 @@ def source_dir(tmp_path):
 def dest_dir_with_index(tmp_path):
     """
     Destination checkpoint directory pre-populated with a single model shard
-    and a model.safetensors.index.json. Represents the common quantized-model
-    output where an index already exists and should be updated in place.
+    and a model.safetensors.index.json whose metadata carries the shard's
+    totals. Represents the common quantized-model output where an index
+    already exists and should be updated in place.
     """
     dest = tmp_path / "dest_index"
+    dest.mkdir()
+
+    tensors = {"model.layer0.weight": torch.randn(4, 4)}
+    shard_name = "model-00001-of-00001.safetensors"
+    _make_safetensors(str(dest / shard_name), tensors)
+
+    index = {
+        "metadata": {
+            "total_parameters": sum(t.numel() for t in tensors.values()),
+            "total_size": sum(t.nbytes for t in tensors.values()),
+        },
+        "weight_map": {"model.layer0.weight": shard_name},
+    }
+    with open(dest / SAFE_WEIGHTS_INDEX_NAME, "w") as f:
+        json.dump(index, f)
+
+    return dest
+
+
+@pytest.fixture()
+def dest_dir_index_missing_totals(tmp_path):
+    """
+    Destination checkpoint directory like dest_dir_with_index, but whose index
+    metadata lacks the total_size/total_parameters entries. Totals should be
+    computed from the existing tensors instead of being assumed to be zero.
+    """
+    dest = tmp_path / "dest_missing_totals"
     dest.mkdir()
 
     tensors = {"model.layer0.weight": torch.randn(4, 4)}
@@ -98,6 +126,43 @@ def dest_dir_with_index(tmp_path):
         json.dump(index, f)
 
     return dest
+
+
+@pytest.fixture()
+def source_dir_consolidated_index(tmp_path):
+    """
+    Multi-shard source checkpoint that uses a nonstandard index filename
+    (consolidated.safetensors.index.json), as is the case for e.g.
+    RedHatAI/Mistral-Small-4-119B-2603-NVFP4.
+    """
+    src = tmp_path / "source_consolidated"
+    src.mkdir()
+
+    shard1 = {
+        "model.layer0.weight": torch.randn(4, 4),
+        "mtp.layer0.weight": torch.randn(3, 3),
+    }
+    shard2 = {
+        "model.layer1.weight": torch.randn(4, 4),
+        "mtp.layer1.weight": torch.randn(3, 3),
+    }
+
+    _make_safetensors(str(src / "consolidated-00001-of-00002.safetensors"), shard1)
+    _make_safetensors(str(src / "consolidated-00002-of-00002.safetensors"), shard2)
+
+    index = {
+        "metadata": {},
+        "weight_map": {
+            "model.layer0.weight": "consolidated-00001-of-00002.safetensors",
+            "mtp.layer0.weight": "consolidated-00001-of-00002.safetensors",
+            "model.layer1.weight": "consolidated-00002-of-00002.safetensors",
+            "mtp.layer1.weight": "consolidated-00002-of-00002.safetensors",
+        },
+    }
+    with open(src / "consolidated.safetensors.index.json", "w") as f:
+        json.dump(index, f)
+
+    return src
 
 
 # ---------------------------------------------------------------------------
@@ -184,6 +249,10 @@ class TestSaveMtpTensorsToCheckpoint:
             initial_metadata = json.load(f).get("metadata", {})
         initial_size = initial_metadata.get("total_size", 0)
         initial_parameters = initial_metadata.get("total_parameters", 0)
+        # the baseline totals must be non-zero, otherwise this test would not
+        # distinguish an incremental update from a from-scratch overwrite
+        assert initial_size > 0
+        assert initial_parameters > 0
 
         save_mtp_tensors_to_checkpoint(str(source_dir), str(dest_dir_with_index))
 
@@ -209,6 +278,104 @@ class TestSaveMtpTensorsToCheckpoint:
         )
         assert index["metadata"]["total_size"] == expected_size
         assert index["metadata"]["total_parameters"] == expected_parameters
+
+    def test_index_missing_totals_computed(
+        self, source_dir, dest_dir_index_missing_totals
+    ):
+        """
+        Verify that when the destination index exists but is missing the
+        metadata totals, they are computed from the tensors already referenced
+        by the index rather than being assumed to be zero, and then
+        incremented by the added MTP tensors.
+        """
+        save_mtp_tensors_to_checkpoint(
+            str(source_dir), str(dest_dir_index_missing_totals)
+        )
+
+        with open(dest_dir_index_missing_totals / SAFE_WEIGHTS_INDEX_NAME) as f:
+            index = json.load(f)
+
+        # totals are bytes/parameter counts of the existing destination
+        # tensors plus the newly added MTP tensors, not zero plus the MTP
+        # tensors
+        existing = _read_safetensors(
+            str(dest_dir_index_missing_totals / "model-00001-of-00001.safetensors")
+        )
+        added = _read_safetensors(
+            str(dest_dir_index_missing_totals / "model_mtp.safetensors")
+        )
+        expected_size = sum(t.nbytes for t in existing.values()) + sum(
+            t.nbytes for t in added.values()
+        )
+        expected_parameters = sum(t.numel() for t in existing.values()) + sum(
+            t.numel() for t in added.values()
+        )
+        assert index["metadata"]["total_size"] == expected_size
+        assert index["metadata"]["total_parameters"] == expected_parameters
+
+    def test_nonstandard_source_index_name(
+        self, source_dir_consolidated_index, dest_dir_with_index
+    ):
+        """
+        Verify that MTP tensors are extracted from a source model whose index
+        file uses a nonstandard name (consolidated.safetensors.index.json)
+        instead of model.safetensors.index.json.
+        """
+        save_mtp_tensors_to_checkpoint(
+            str(source_dir_consolidated_index), str(dest_dir_with_index)
+        )
+
+        saved = _read_safetensors(str(dest_dir_with_index / "model_mtp.safetensors"))
+        assert set(saved.keys()) == {"mtp.layer0.weight", "mtp.layer1.weight"}
+
+        # saved values are identical to the ones in the source shards
+        expected = {}
+        for shard in (
+            "consolidated-00001-of-00002.safetensors",
+            "consolidated-00002-of-00002.safetensors",
+        ):
+            with safe_open(
+                str(source_dir_consolidated_index / shard), framework="pt", device="cpu"
+            ) as f:
+                for key in f.keys():
+                    if key.startswith("mtp"):
+                        expected[key] = f.get_tensor(key)
+        for key in expected:
+            assert torch.equal(saved[key], expected[key])
+
+    def test_nonstandard_dest_index_name(self, source_dir, tmp_path):
+        """
+        Verify that when the destination index file uses a nonstandard name,
+        it is updated in place rather than producing a second, standard-named
+        index alongside the stale one.
+        """
+        dest = tmp_path / "dest_consolidated"
+        dest.mkdir()
+
+        tensors = {"model.layer0.weight": torch.randn(4, 4)}
+        _make_safetensors(str(dest / "consolidated.safetensors"), tensors)
+
+        index = {
+            "metadata": {
+                "total_parameters": sum(t.numel() for t in tensors.values()),
+                "total_size": sum(t.nbytes for t in tensors.values()),
+            },
+            "weight_map": {"model.layer0.weight": "consolidated.safetensors"},
+        }
+        with open(dest / "consolidated.safetensors.index.json", "w") as f:
+            json.dump(index, f)
+
+        save_mtp_tensors_to_checkpoint(str(source_dir), str(dest))
+
+        # the nonstandard index is updated in place and no second index file
+        # is created
+        assert not (dest / SAFE_WEIGHTS_INDEX_NAME).exists()
+        with open(dest / "consolidated.safetensors.index.json") as f:
+            updated = json.load(f)
+
+        assert updated["weight_map"].get("mtp.layer0.weight") == "model_mtp.safetensors"
+        assert updated["weight_map"].get("mtp.layer1.weight") == "model_mtp.safetensors"
+        assert "model.layer0.weight" in updated["weight_map"]
 
     def test_single_shard_dest_creates_index(self, source_dir, tmp_path):
         """
@@ -237,6 +404,17 @@ class TestSaveMtpTensorsToCheckpoint:
         assert index["weight_map"].get("mtp.layer0.weight") == "model_mtp.safetensors"
         assert not (dest / SAFE_WEIGHTS_NAME).exists()
         assert set(get_weight_mappings(str(dest))) == set(index["weight_map"])
+
+        # metadata totals cover both the backbone and the MTP tensors and are
+        # measured in bytes
+        backbone = _read_safetensors(str(dest / "model_backbone.safetensors"))
+        mtp = _read_safetensors(str(dest / "model_mtp.safetensors"))
+        assert index["metadata"]["total_size"] == sum(
+            t.nbytes for t in backbone.values()
+        ) + sum(t.nbytes for t in mtp.values())
+        assert index["metadata"]["total_parameters"] == sum(
+            t.numel() for t in backbone.values()
+        ) + sum(t.numel() for t in mtp.values())
 
     def test_selected_copy_preserves_weights_and_expanded_ignores(
         self, tmp_path, dest_dir_with_index
@@ -344,6 +522,14 @@ class TestSaveMtpTensorsToCheckpoint:
 
         assert index["weight_map"].get("mtp.layer0.weight") == "model_mtp.safetensors"
         assert index["weight_map"].get("mtp.layer1.weight") == "model_mtp.safetensors"
+
+        # the fresh index's totals reflect exactly the newly added MTP
+        # tensors, measured in bytes
+        added = _read_safetensors(str(empty_dest / "model_mtp.safetensors"))
+        assert index["metadata"]["total_size"] == sum(t.nbytes for t in added.values())
+        assert index["metadata"]["total_parameters"] == sum(
+            t.numel() for t in added.values()
+        )
 
     def test_custom_mtp_prefix(self, dest_dir_with_index, tmp_path):
         """
