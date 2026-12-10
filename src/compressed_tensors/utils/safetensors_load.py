@@ -6,10 +6,12 @@ import os
 import re
 import struct
 from collections.abc import Iterable
+from math import prod
 
 import torch
 from compressed_tensors.base import QUANTIZATION_CONFIG_NAME
 from huggingface_hub import list_repo_files
+from loguru import logger
 from safetensors import safe_open
 from safetensors.torch import save_file
 from transformers.file_utils import CONFIG_NAME
@@ -30,6 +32,7 @@ __all__ = [
     "get_quantization_config",
     "find_safetensors_index_path",
     "find_safetensors_index_file",
+    "find_safetensors_index",
     "get_weight_map",
     "update_safetensors_index",
     "is_weights_file",
@@ -213,6 +216,52 @@ def find_safetensors_index_file(model_files: dict[str, str]) -> str | None:
     return None
 
 
+def find_safetensors_index(model_stub: str | os.PathLike) -> str | None:
+    """
+    Locate the safetensors index file of a model without downloading any of
+    the model's weight shards. Applies the same lookup rules as
+    `find_safetensors_index_file` (including the fallback for nonstandard
+    index names like consolidated.safetensors.index.json), but only the index
+    file itself is resolved and downloaded when `model_stub` is a
+    HuggingFace model stub.
+
+    :param model_stub: local path to a model directory or HuggingFace model stub
+    :return: resolved local path to the index file, or None if the model has
+        no safetensors index file
+    """
+    index_path = cached_file(
+        model_stub,
+        SAFE_WEIGHTS_INDEX_NAME,
+        _raise_exceptions_for_missing_entries=False,
+    )
+    if index_path is not None:
+        # happy path: the model has the standard index file
+        return index_path
+
+    # Fallback when names like consolidated.safetensors.index.json are used
+    # as is the case for RedHatAI/Mistral-Small-4-119B-2603-NVFP4. Listing
+    # the model's files for either branch below does not download any of them.
+    if os.path.isdir(model_stub):
+        file_names = _walk_directory_files(
+            model_stub, ignore=[".cache", ".gitattributes"]
+        )
+    elif os.path.exists(model_stub):
+        # a local file cannot contain an index file
+        return None
+    else:
+        file_names = list_repo_files(model_stub)
+
+    for file_name in file_names:
+        if file_name.endswith(SAFE_WEIGHTS_INDEX_NAME):
+            return cached_file(model_stub, file_name)
+
+    for file_name in file_names:
+        if file_name.endswith(".safetensors.index.json"):
+            return cached_file(model_stub, file_name)
+
+    return None
+
+
 def get_weight_map(model_files: dict[str, str]) -> dict[str, str]:
     """
     Get weight map from full list of model_files.
@@ -241,6 +290,7 @@ def update_safetensors_index(
     save_directory: str | os.PathLike,
     total_size: int,
     weight_map: dict[str, str],
+    total_parameters: int = 0,
 ):
     """
     Write (or overwrite) the safetensors weight index file in save_directory.
@@ -250,6 +300,8 @@ def update_safetensors_index(
     :param save_directory: directory containing the checkpoint
     :param total_size: total byte size of all shards, stored in index metadata
     :param weight_map: mapping from tensor name to shard filename
+    :param total_parameters: total number of parameters across all shards, stored
+        in index metadata
     """
     file_path = find_safetensors_index_path(save_directory)
     if file_path is None:
@@ -260,6 +312,7 @@ def update_safetensors_index(
             {
                 "metadata": {
                     "total_size": total_size,
+                    "total_parameters": total_parameters,
                 },
                 "weight_map": weight_map,
             },
@@ -394,6 +447,113 @@ def get_weight_mappings(path_to_model_or_tensors: str) -> dict[str, str]:
             header[key] = os.path.join(path_to_model_or_tensors, value)
 
     return header
+
+
+def load_safetensor_index_data(model_stub: str) -> dict:
+    """
+    Load data from a model's `model.safetensors.index.json` file. This function
+    is guaranteed to return a dictionary containing `weight_map`,
+    `metadata.total_parameters`, and `metadata.total_size` fields, where
+    `total_size` is measured in bytes and `total_parameters` is a parameter
+    count.
+
+    If a model does not have a `model.safetensors.index.json` file, the data will
+    be generated from the singular `model.safetensors` or a dictionary with empty
+    values will be returned.
+
+    If the index file does not contain `metadata.total_size` or
+    `metadata.total_parameters`, the missing totals are computed from the
+    tensors referenced by the index's weight_map rather than being assumed to
+    be zero, so that later updates are not relative to an incorrect baseline.
+
+    :param model_stub: model stub of model index to load
+    :return: index information for model
+    """
+    index_path = find_safetensors_index(model_stub)
+
+    if index_path is not None:
+        # happy path: an index file exists
+        with open(index_path, "r") as file:
+            data: dict = json.load(file)
+
+        weight_map = data.setdefault("weight_map", {})
+        metadata = data.setdefault("metadata", {})
+
+        if "total_size" not in metadata or "total_parameters" not in metadata:
+            # totals missing from the index; compute them from the model's
+            # tensors rather than assuming zero
+            shard_paths = [
+                cached_file(model_stub, shard_name)
+                for shard_name in set(weight_map.values())
+            ]
+            total_parameters, total_size = _count_safetensors_totals(shard_paths)
+            if "total_parameters" not in metadata:
+                metadata["total_parameters"] = total_parameters
+            if "total_size" not in metadata:
+                metadata["total_size"] = total_size
+
+        return data
+
+    else:
+        model_file_path = cached_file(
+            model_stub,
+            SAFE_WEIGHTS_NAME,
+            _raise_exceptions_for_missing_entries=False,
+        )
+
+        if model_file_path is not None:
+            # less happy path: `model.safetensors` exists, construct index from it
+            with safe_open(model_file_path, framework="pt", device="cpu") as file:
+                key_names = list(file.keys())
+
+            total_parameters, total_size = _count_safetensors_totals([model_file_path])
+
+            return {
+                "weight_map": {key: SAFE_WEIGHTS_NAME for key in key_names},
+                "metadata": {
+                    "total_parameters": total_parameters,
+                    "total_size": total_size,
+                },
+            }
+
+    # unhappy path: neither file exists
+    logger.warning(
+        f"Could not find {SAFE_WEIGHTS_INDEX_NAME} or {SAFE_WEIGHTS_NAME} in "
+        f"{model_stub}, assuming that the model is empty"
+    )
+    return {"weight_map": {}, "metadata": {"total_parameters": 0, "total_size": 0}}
+
+
+def get_torch_bit_depth(dtype: torch.dtype) -> int:
+    """Get the number of bits used to represent a torch dtype"""
+    if torch.is_floating_point(torch.tensor([], dtype=dtype)):
+        return torch.finfo(dtype).bits
+    else:
+        return torch.iinfo(dtype).bits
+
+
+def _count_safetensors_totals(file_paths: Iterable[str]) -> tuple[int, int]:
+    """
+    Count the total number of parameters and total byte size of the tensors
+    contained in the given safetensors files. Only tensor metadata (shapes and
+    dtypes) is read; no tensor data is loaded.
+
+    :param file_paths: iterable of resolved local safetensors file paths
+    :return: tuple of (total number of parameters, total size in bytes)
+    """
+    total_parameters = 0
+    total_size = 0
+    for file_path in file_paths:
+        with safe_open(file_path, framework="pt", device="cpu") as file:
+            for key in file.keys():
+                tensor = file.get_slice(key)  # does not load data
+                numel = prod(tensor.get_shape())
+                bit_depth = get_torch_bit_depth(str_to_torch_dtype[tensor.get_dtype()])
+
+                total_parameters += numel
+                total_size += numel * bit_depth // 8
+
+    return total_parameters, total_size
 
 
 def get_nested_weight_mappings(
@@ -564,19 +724,32 @@ def _fetch_and_save_prefix_tensors(
     :param shard_name: filename for the new shard
     :return: dict mapping tensor key to tensor
     """
-    model_files = get_checkpoint_files(source_model)
-    weight_map = get_weight_map(model_files)
+    index_path = find_safetensors_index(source_model)
 
     tensors = {}
-    for key, weight_shard_name in weight_map.items():
-        if key.startswith(prefix):
-            if weight_shard_name not in model_files:
-                raise ValueError(
-                    f"Could not find shard {weight_shard_name} for tensor {key}"
-                )
-            filepath = model_files[weight_shard_name]
+
+    if index_path is not None:
+        with open(index_path, "r") as f:
+            weight_map = json.load(f)["weight_map"]
+
+        prefix_shards = {
+            shard_file
+            for key, shard_file in weight_map.items()
+            if key.startswith(prefix)
+        }
+
+        for prefix_shard in prefix_shards:
+            filepath = cached_file(source_model, prefix_shard)
             with safe_open(filepath, framework="pt", device="cpu") as f:
-                tensors[key] = f.get_tensor(key)
+                for key in f.keys():
+                    if key.startswith(prefix):
+                        tensors[key] = f.get_tensor(key)
+    else:
+        filepath = cached_file(source_model, SAFE_WEIGHTS_NAME)
+        with safe_open(filepath, framework="pt", device="cpu") as f:
+            for key in f.keys():
+                if key.startswith(prefix):
+                    tensors[key] = f.get_tensor(key)
 
     if len(tensors) > 0:
         save_file(tensors, os.path.join(dest_dir, shard_name))
