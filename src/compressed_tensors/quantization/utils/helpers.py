@@ -56,17 +56,28 @@ def calculate_qparams(
     global_scale: Tensor | None = None,
 ) -> tuple[FloatTensor, IntTensor]:
     """
+    Calculate affine scales and zero points from observed minimum and maximum values.
+
+    This function does not fit codebook parameters. Codebook formats require a
+    higher-level codebook observer to fit their codebooks and scales.
+
     :param min_vals: tensor of min value(s) to calculate scale(s) and zero point(s)
         from
     :param max_vals: tensor of max value(s) to calculate scale(s) and zero point(s)
         from
-    :param quantization_args: settings to quantization
+    :param quantization_args: affine quantization settings
     :param global_scale: additional global scale to scale the locally generated scale
         currently only applied/supported for Fp4
 
     :return: tuple of the calculated scale(s) and zero point(s). For FP4, the calculated
         scale is of dtype FP8
     """
+    if quantization_args.type == QuantizationType.CODEBOOK:
+        raise ValueError(
+            "calculate_qparams supports affine quantization only; "
+            "codebook qparams must be fitted by a higher-level codebook observer"
+        )
+
     # based on the implementations for consuming quantized values,
     # 0.0 must always be representable within the quantized range
     min_vals = torch.min(min_vals, torch.zeros_like(min_vals))
