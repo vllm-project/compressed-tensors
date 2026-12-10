@@ -184,10 +184,13 @@ def _quantize_dequantize(
     if global_scale is not None:
         scale = scale / global_scale
 
-    scaled = x / scale
+    # Divide in float32: for bf16/fp16 inputs, x / scale is rounded to the input
+    # dtype first (bf16 has ulp 0.5 in [64, 128)), which moves values across
+    # integer rounding boundaries and yields different codes than fp32 math.
+    scaled = x.float() / scale.float()
 
     if zero_point is not None:
-        scaled += zero_point.to(x.dtype)
+        scaled += zero_point.float()
 
     # clamp and round (stays in float — no int8/fp8 intermediate)
     quantized = round_to_quantized_type_args(
@@ -533,9 +536,11 @@ def _quantize(
     if global_scale is not None:
         scale = scale / global_scale
 
-    scaled = x / scale
+    # see _quantize_dequantize: divide in float32 so bf16/fp16 inputs are not
+    # rounded before the integer rounding step
+    scaled = x.float() / scale.float()
     if zero_point is not None:
-        scaled += zero_point.to(x.dtype)
+        scaled += zero_point.float()
     quantized_ground = round_to_quantized_type_args(
         tensor=scaled, args=args, min=q_min, max=q_max
     )

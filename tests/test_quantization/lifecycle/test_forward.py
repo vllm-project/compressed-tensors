@@ -1227,3 +1227,72 @@ def test_calculate_range_memoized_on_field_values():
     q_min_8, q_max_8 = calculate_range(QuantizationArgs(num_bits=8, type="int"), device)
     assert q_min_8.item() == -128.0
     assert q_max_8.item() == 127.0
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize(
+    "num_bits,strategy,group_size",
+    [(8, "channel", None), (8, "group", 128), (4, "group", 128)],
+)
+@requires_gpu
+def test_quantize_triton_matches_cpu_low_precision(
+    dtype, num_bits, strategy, group_size
+):
+    """Half precision inputs must produce the same integer codes on CPU and GPU.
+
+    The eager path used to divide in the input dtype, so the quotient was
+    rounded before the integer rounding step (the bf16 ulp is 0.5 in
+    [64, 128)), and the resulting codes differed from the float32 Triton kernel.
+    """
+    num_rows = 256
+    if strategy == "channel":
+        args = QuantizationArgs(
+            num_bits=num_bits,
+            type="int",
+            symmetric=True,
+            strategy=QuantizationStrategy.CHANNEL,
+        )
+        x_cpu = torch.randn(num_rows, 1024)
+        scale_cpu = torch.rand(num_rows, 1) * 0.01 + 0.001
+    else:
+        args = QuantizationArgs(
+            num_bits=num_bits,
+            type="int",
+            symmetric=True,
+            strategy=QuantizationStrategy.GROUP,
+            group_size=group_size,
+        )
+        num_groups = 1024 // group_size
+        x_cpu = torch.randn(num_rows, num_groups, group_size)
+        scale_cpu = torch.rand(num_rows, num_groups, 1) * 0.01 + 0.001
+
+    x_cpu = x_cpu.to(dtype)
+    scale_cpu = scale_cpu.to(dtype)
+
+    q_min_cpu, q_max_cpu = calculate_range(args, torch.device("cpu"))
+    cpu_out = _quantize(
+        x=x_cpu,
+        scale=scale_cpu,
+        zero_point=None,
+        q_min=q_min_cpu,
+        q_max=q_max_cpu,
+        args=args,
+    )
+
+    q_min_accel, q_max_accel = calculate_range(
+        args, torch.accelerator.current_accelerator()
+    )
+    accel_out = _quantize(
+        x=_to_accel(x_cpu),
+        scale=_to_accel(scale_cpu),
+        zero_point=None,
+        q_min=q_min_accel,
+        q_max=q_max_accel,
+        args=args,
+    ).cpu()
+
+    mismatches = (cpu_out != accel_out).sum().item()
+    assert mismatches == 0, (
+        f"{mismatches}/{cpu_out.numel()} int codes differ between CPU and GPU "
+        f"for {dtype} inputs"
+    )
