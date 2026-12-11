@@ -109,9 +109,10 @@ def _process_block(
     # restore padded shape
     output = x_blocks.transpose(1, 2).reshape(padded_shape)
 
-    # truncate to original dimensions if padding was applied
+    # truncate to original dimensions if padding was applied. Truncating padded
+    # columns leaves a strided view, which safetensors cannot save
     if original_shape != padded_shape:
-        output = output[tuple([slice(v) for v in original_shape])]
+        output = output[tuple([slice(v) for v in original_shape])].contiguous()
 
     return output
 
