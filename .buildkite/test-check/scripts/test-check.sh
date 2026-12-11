@@ -29,7 +29,7 @@ HF_OIDC_ID_TOKEN="$(buildkite-agent oidc request-token --audience https://huggin
 export HF_OIDC_ID_TOKEN
 HF_TOKEN="$(hf auth token)"
 export HF_TOKEN
-unset HF_OIDC_ID_TOKEN
+unset HF_OIDC_ID_TOKEN HF_OIDC_RESOURCE
 
 # verify that the exchanged token can access an approved gated repository
 python - <<'PY'
