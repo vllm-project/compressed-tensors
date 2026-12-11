@@ -87,24 +87,6 @@ def copy_formats_after_compression(config: "QuantizationConfig", model: Module) 
                 break
 
 
-class _SchemeKey:
-    """Dict key for one scheme object.
-
-    ``QuantizationScheme`` is not hashable, and compression assigns
-    ``format`` on that object later. Modules that share a scheme object
-    share a group.
-    """
-
-    def __init__(self, scheme: QuantizationScheme):
-        self.scheme = scheme
-
-    def __hash__(self) -> int:
-        return id(self.scheme)
-
-    def __eq__(self, other: object) -> bool:
-        return isinstance(other, _SchemeKey) and self.scheme is other.scheme
-
-
 def _targets_are_linear(targets: list[str]) -> bool:
     """True when every target is the ``Linear`` class name.
 
@@ -263,8 +245,11 @@ class QuantizationConfig(BaseModel):
             is_cached_attention_module,
         )
 
-        # One scheme object is one group. Insertion order is the group order.
-        grouped: dict[_SchemeKey, list[str]] = defaultdict(list)
+        # One scheme object is one group, in insertion order. The dict is
+        # keyed by ``id`` because ``QuantizationScheme`` is not hashable;
+        # each value keeps a reference to the scheme, so an id cannot be
+        # reused while the dict is in use.
+        grouped: dict[int, tuple[QuantizationScheme, list[str]]] = {}
 
         # use any status from modules (in practice, use the last module)
         model_status = None
@@ -296,9 +281,11 @@ class QuantizationConfig(BaseModel):
                 model_status = getattr(submodule, "quantization_status", model_status)
                 quantization_type_names.add(layer_type)
                 scheme = submodule.quantization_scheme
-                module_names = grouped[_SchemeKey(scheme)]
+                group = grouped.get(id(scheme))
+                if group is None:
+                    group = grouped[id(scheme)] = (scheme, [])
                 if name:
-                    module_names.append(name)
+                    group[1].append(name)
 
             if has_kv_cache:
                 model_status = getattr(submodule, "quantization_status", model_status)
@@ -334,8 +321,7 @@ class QuantizationConfig(BaseModel):
         # module keeps its own scheme. A copied scheme with a checkpoint
         # regex in its place leaves qparams behind after decompression.
         config_groups = {}
-        for idx, (key, module_names) in enumerate(grouped.items()):
-            scheme = key.scheme
+        for idx, (scheme, module_names) in enumerate(grouped.values()):
             group_name = "group_" + str(idx)
             if _targets_are_linear(scheme.targets):
                 config_groups[group_name] = scheme
