@@ -26,6 +26,17 @@ __all__ = [
 
 KV_CACHE_ATTR = "kv_cache"
 
+# During uncached calibration (`use_cache=False`), `_kv_cache_attention_hook`
+# injects `QuantizedKVCache` in place of `None` so `cache.update(...)` still
+# executes. Sparse-attention indexers/compressors and attention layers guarded
+# by `if cache is not None:` then call these Cache methods on the wrapper;
+# mirror `cache=None` semantics when no real Cache is wrapped.
+_UNCACHED_CACHE_FALLBACKS: Dict[str, Callable[..., Any]] = {
+    "get_compression_tail": lambda *args, **kwargs: None,
+    "update_compressed_states": lambda states, *args, **kwargs: states,
+    "get_seq_length": lambda *args, **kwargs: 0,
+}
+
 
 class QuantizedKVCache(InternalModule):
     """
@@ -66,14 +77,15 @@ class QuantizedKVCache(InternalModule):
             key_states = forward_quantize(module, key_states, "k", quant_args)
             value_states = forward_quantize(module, value_states, "v", quant_args)
 
-        # original cache
-        if self.past_key_values is not None:
-            ret = self.past_key_values().update(
-                key_states, value_states, *args, **kwargs
-            )
+        # original cache — keep self.past_key_values alive until the attention
+        # post-hook runs so subsequent cache reads/writes within the same
+        # forward pass (e.g., sparse-attention indexers/compressors) can still
+        # delegate to the wrapped cache
+        cache = self.past_key_values() if self.past_key_values is not None else None
+        if cache is not None:
+            ret = cache.update(key_states, value_states, *args, **kwargs)
         else:
             ret = (key_states, value_states)
-        self.past_key_values = None
 
         return ret
 
@@ -83,6 +95,9 @@ class QuantizedKVCache(InternalModule):
         else:
             self.past_key_values = None
 
+    def clear_past_key_values(self):
+        self.past_key_values = None
+
     def __getattr__(self, name: str) -> Any:
         # During calibration this module replaces the model's `past_key_values`
         # in the attention kwargs (see `_kv_cache_attention_hook`), so the model
@@ -90,16 +105,20 @@ class QuantizedKVCache(InternalModule):
         # only call `update()`, which is handled above. However, transformers>=5
         # models may also read the cache *structurally* -- e.g. DiffusionGemma's
         # decoder fetches the encoder cache via `past_key_values.layers[i].keys`
-        # instead of calling `update()`. Such reads would raise AttributeError on
-        # this wrapper. Delegate any attribute this module does not define itself
-        # to the wrapped Cache so structural-API models can be calibrated.
+        # instead of calling `update()` -- or invoke sparse-attention/length
+        # Cache methods after `update()`. Delegate to the wrapped Cache when one
+        # is attached (preserving 1:1 `hasattr` parity), or fall back to
+        # `cache=None` semantics during uncached calibration.
         try:
             return super().__getattr__(name)
         except AttributeError:
             past_key_values = self.__dict__.get("past_key_values")
             cache = past_key_values() if past_key_values is not None else None
-            if cache is not None and name != "past_key_values" and hasattr(cache, name):
-                return getattr(cache, name)
+            if cache is not None:
+                if name != "past_key_values" and hasattr(cache, name):
+                    return getattr(cache, name)
+            elif name in _UNCACHED_CACHE_FALLBACKS:
+                return _UNCACHED_CACHE_FALLBACKS[name]
             raise
 
 
@@ -131,6 +150,17 @@ def _kv_cache_attention_hook(
     return args, kwargs
 
 
+def _kv_cache_attention_post_hook(
+    module: Module, args: Tuple[Any, ...], output: Any
+) -> None:
+    """
+    Hook called after each quantized attention forward pass to clear the
+    weakref to the wrapped cache once all attention sub-steps have finished.
+    """
+    cache: QuantizedKVCache = getattr(module, KV_CACHE_ATTR)
+    cache.clear_past_key_values()
+
+
 def initialize_hooked_kv_cache(model: PreTrainedModel, module: Module):
     """
     Initialize a `QuantizedKVCache` instance attached to attention
@@ -142,6 +172,7 @@ def initialize_hooked_kv_cache(model: PreTrainedModel, module: Module):
         config = model.config.get_text_config(decoder=True)
         module.register_module(KV_CACHE_ATTR, QuantizedKVCache(config, module))
         module.register_forward_pre_hook(_kv_cache_attention_hook, with_kwargs=True)
+        module.register_forward_hook(_kv_cache_attention_post_hook, always_call=True)
 
 
 # ----- hooks ----- #
