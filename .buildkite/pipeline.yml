@@ -2,7 +2,6 @@ steps:
   # Test check pipeline
   - label: ":gear: Compressed-Tensors Smoke, Sanity and Regression"
     command: |
-      RUNNER=$$(buildkite-agent meta-data get "test-runner" --default "H100duo")
       echo "╔══════════════════════════════════════════╗"
       echo "║          BUILD SUMMARY                   ║"
       echo "╠══════════════════════════════════════════╣"
@@ -11,9 +10,9 @@ steps:
       echo "║ Branch        : $${BUILDKITE_BRANCH}"
       echo "║ Commit        : $${BUILDKITE_COMMIT:0:8}"
       echo "║ PR            : $${BUILDKITE_PULL_REQUEST:-none}"
-      echo "║ GPU Runner    : $${RUNNER}"
+      echo "║ GPU Runner    : H100duo"
       echo "╚══════════════════════════════════════════╝"
-      buildkite-agent pipeline upload .buildkite/test-check/test-check-$${RUNNER}.yml
+      buildkite-agent pipeline upload .buildkite/test-check/test-check-H100duo.yml
   
   # Test check pipeline on XPU (only when relevant paths changed)
   - label: ":gear: Compressed-Tensors Smoke, Sanity and Regression on XPU"
