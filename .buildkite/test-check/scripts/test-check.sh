@@ -24,5 +24,23 @@ export UV_TORCH_BACKEND=cu130
 export HF_HOME=/model-cache
 uv pip install .[dev] --index-strategy unsafe-best-match --extra-index-url https://download.pytorch.org/whl/cu130
 
+# exchange the Buildkite workload identity for a short-lived Hugging Face token
+HF_OIDC_ID_TOKEN="$(buildkite-agent oidc request-token --audience https://huggingface.co)"
+export HF_OIDC_ID_TOKEN
+HF_TOKEN="$(hf auth token)"
+export HF_TOKEN
+unset HF_OIDC_ID_TOKEN
+
+# verify that the exchanged token can access an approved gated repository
+python - <<'PY'
+from huggingface_hub import hf_hub_download
+
+hf_hub_download(
+    repo_id="meta-llama/Llama-3.1-8B-Instruct",
+    filename="config.json",
+    force_download=True,
+)
+PY
+
 # run tests
 make test
