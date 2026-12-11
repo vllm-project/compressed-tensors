@@ -246,7 +246,10 @@ def test_from_pretrained(config: QuantizationConfig):
         # modules that carry the scheme.
         if original.targets == ["Linear"]:
             assert saved.targets == original.targets
-            assert saved == original
+            # applying the config resolves the scheme's format; that is the
+            # only field that differs from the config that was applied
+            assert saved.format is not None
+            assert saved.model_copy(update={"format": None}) == original
             continue
         matched = [
             name
@@ -600,7 +603,11 @@ def test_apply_attention():
     apply_quantization_config(model, config)
 
     for layer in model.model.layers:
-        assert getattr(layer.self_attn, "quantization_scheme") == scheme
+        # applying the config resolves the scheme's format; that is the
+        # only field that differs from the scheme that was applied
+        applied = getattr(layer.self_attn, "quantization_scheme")
+        assert applied.format is not None
+        assert applied.model_copy(update={"format": None}) == scheme
         assert hasattr(layer.self_attn, "q_scale")
         assert hasattr(layer.self_attn, "k_scale")
         assert hasattr(layer.self_attn, "v_scale")
@@ -705,8 +712,12 @@ def test_apply_model(config, expected_schemes):
             assert hasattr(
                 module, "quantization_scheme"
             ), f"{name} should have quantization_scheme"
+            # applying the config resolves the scheme's format; that is
+            # the only field that differs from the expected scheme
+            applied = module.quantization_scheme
+            assert applied.format is not None, f"{name} scheme format not resolved"
             assert (
-                module.quantization_scheme == expected_schemes[name]
+                applied.model_copy(update={"format": None}) == expected_schemes[name]
             ), f"{name} has wrong scheme"
         else:
             assert not hasattr(
