@@ -107,7 +107,10 @@ def calculate_qparams(
                 "Asymmetric Quantization is not supported for FP4 and FP6"
             )
         scales = (max_vals - min_vals) / bit_range.to(max_vals.dtype)
-        zero_points = bit_min - (min_vals / scales)
+        # Exact-zero and underflowed scales use a zero point of 0.
+        zero_scale = scales == 0
+        safe_scales = torch.where(zero_scale, 1.0, scales)
+        zero_points = torch.where(zero_scale, 0.0, bit_min - (min_vals / safe_scales))
         zero_points = torch.clamp(zero_points, bit_min, bit_max)
 
     # 2. Conditionally scale the generated local scale by a global_scale
