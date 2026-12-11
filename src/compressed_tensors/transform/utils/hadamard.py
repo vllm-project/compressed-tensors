@@ -73,8 +73,15 @@ def random_hadamard_matrix(
     Q = torch.randint(low=0, high=2, size=(size,), generator=gen, dtype=dtype)  # cpu
     Q = Q.to(device=device)
     Q = Q * 2 - 1
-    Q = torch.diag(Q)
-    return _matmul_hadU(Q)
+    hadK = _fetch_hadamard_divisor(size, Q.dtype, device=Q.device)
+    if hadK is None:
+        raise ValueError(f"Cannot construct random hadamard matrix of size {size}")
+    hadP = deterministic_hadamard_matrix(size // hadK.size(0), Q.dtype, Q.device)
+
+    # _matmul_hadU(X) is X @ kron(hadK.T, hadP). For diagonal X, this only
+    # scales rows. Preserve the transpose and factor order: stored hadK matrices
+    # need not be symmetric, and changing either would change seeded results.
+    return torch.kron(hadK.T.contiguous(), hadP).mul_(Q.unsqueeze(1))
 
 
 def is_pow2(n: int) -> bool:
