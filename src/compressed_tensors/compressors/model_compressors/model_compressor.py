@@ -271,6 +271,12 @@ class ModelCompressor:
         """
 
         def ct_decompress_hook(model, args):
+            # torch picks `model.forward` before running pre-hooks, so if the root
+            # carries an accelerate hook, this call is already bound to accelerate's
+            # wrapper, which still needs the `_hf_hook` and `_old_forward` attributes
+            # that `from_accelerate` removes below
+            had_accelerate_hook = hasattr(model, "_hf_hook")
+
             # A forward pass fires this hook independently on each rank and is not
             # synchronized across ranks, so decompression here must be a purely local
             # operation. `as_single_threaded` disables distributed coordination
@@ -279,6 +285,9 @@ class ModelCompressor:
             with as_single_threaded():
                 self.decompress_model(model)
             # decompress_model already removes the hook via remove_decompression_hook
+
+            if had_accelerate_hook and not hasattr(model, "_hf_hook"):
+                _finish_call_without_accelerate(model)
 
         # compress_model may run more than once (on load and again on each save);
         # keep a single hook so the model is decompressed only once
@@ -297,3 +306,38 @@ class ModelCompressor:
         if hasattr(model, "ct_decompress_hook"):
             model.ct_decompress_hook.remove()
             delattr(model, "ct_decompress_hook")
+
+
+class _PassthroughHook:
+    """
+    Stand-in for an accelerate `ModelHook` that leaves inputs and outputs untouched
+    """
+
+    no_grad = False
+
+    def pre_forward(self, module, *args, **kwargs):
+        return args, kwargs
+
+    def post_forward(self, module, output):
+        return output
+
+
+def _finish_call_without_accelerate(model: torch.nn.Module):
+    """
+    Let a forward call that was bound to accelerate's wrapper before its hook was
+    removed run to completion. The wrapper is given a passthrough hook and the
+    restored forward for this one call, so it behaves like every later call, and
+    both attributes are dropped again once the call returns or raises.
+
+    :param model: root module whose accelerate hook was removed mid-call
+    """
+    model._hf_hook = _PassthroughHook()
+    model._old_forward = model.forward
+
+    def cleanup(module, args, output):
+        handle.remove()
+        for name in ("_hf_hook", "_old_forward"):
+            if name in module.__dict__:
+                delattr(module, name)
+
+    handle = model.register_forward_hook(cleanup, always_call=True)
