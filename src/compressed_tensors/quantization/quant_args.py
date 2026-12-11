@@ -56,7 +56,7 @@ class FP4_E2M1_DATA(FloatArgs):
 
     @staticmethod
     def cast_to_fp4(x: torch.Tensor) -> torch.Tensor:
-        """Round float values to the nearest E2M1 representable value.
+        """Round float values to the nearest E2M1 value, with ties to even.
 
         Uses Triton for CUDA/XPU tensors when available, falls back to
         torch.compile for CPU tensors.
