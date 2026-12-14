@@ -9,7 +9,7 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.nn as nn
-from compressed_tensors import ModelCompressor
+from compressed_tensors import ModelCompressor, compress_module
 from compressed_tensors.config import CompressionFormat
 from compressed_tensors.quantization import (
     QuantizationArgs,
@@ -99,6 +99,65 @@ def create_quantization_scheme(
 
 class TestModelCompressorCompression:
     """Test compression and decompression functionality."""
+
+    @pytest.mark.parametrize("trigger", ["explicit", "forward"])
+    @pytest.mark.parametrize(
+        "unpacked_status", [QuantizationStatus.FROZEN, QuantizationStatus.DECOMPRESSED]
+    )
+    @pytest.mark.parametrize(
+        "bits,quant_type,format",
+        [
+            (4, "int", "pack-quantized"),
+            (8, "int", "int-quantized"),
+            (8, "float", "float-quantized"),
+        ],
+    )
+    @torch.no_grad()
+    def test_decompress_mixed_model(
+        self, trigger, unpacked_status, bits, quant_type, format
+    ):
+        model = TwoLayerModel()
+        config = create_quantization_config(
+            bits=bits, type=quant_type, strategy="channel", format=format
+        )
+        apply_quantization_config(model, config)
+        for layer in (model.layer1, model.layer2):
+            layer.weight.fill_(0.25)
+            layer.weight_scale.fill_(0.125)
+            layer.weight_zero_point.zero_()
+            layer.quantization_status = QuantizationStatus.FROZEN
+        model.layer2.quantization_status = unpacked_status
+        expected_packed_weight = model.layer1.weight.clone()
+        expected_unpacked = {
+            name: tensor.clone() for name, tensor in model.layer2.state_dict().items()
+        }
+        compress_module(model.layer1, format=format)
+        compressor = ModelCompressor.from_pretrained_model(model)
+        compressor.add_decompress_hook(model)
+
+        if trigger == "forward":
+            assert torch.isfinite(model(torch.ones(1, 10))).all()
+        else:
+            compressor.decompress_model(model)
+
+        assert model.layer1.quantization_status == QuantizationStatus.DECOMPRESSED
+        torch.testing.assert_close(
+            model.layer1.weight, expected_packed_weight, rtol=0, atol=0
+        )
+        assert model.layer2.quantization_status == unpacked_status
+        torch.testing.assert_close(
+            model.layer2.state_dict(), expected_unpacked, rtol=0, atol=0
+        )
+        assert not hasattr(model, "ct_decompress_hook")
+
+        # Repeated decompression must preserve the now-unpacked layers too.
+        compressor.decompress_model(model)
+        torch.testing.assert_close(
+            model.layer1.weight, expected_packed_weight, rtol=0, atol=0
+        )
+        torch.testing.assert_close(
+            model.layer2.state_dict(), expected_unpacked, rtol=0, atol=0
+        )
 
     def test_compress_model_basic(self):
         """Test basic model compression."""

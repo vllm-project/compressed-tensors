@@ -188,7 +188,10 @@ class ModelCompressor:
 
     def decompress_model(self, model: torch.nn.Module) -> None:
         """
-        Decompress the model's parameters in memory
+        Decompress the model's compressed parameters in memory.
+
+        Leave unpacked quantized modules unchanged, including layers added by a
+        subsequent quantization pass and layers already decompressed.
 
         :param model: model whose parameters should be decompressed in place
         """
@@ -202,6 +205,8 @@ class ModelCompressor:
             module
             for _, module in model.named_modules(remove_duplicate=True)
             if is_module_quantized(module)
+            and getattr(module, "quantization_status", None)
+            == QuantizationStatus.COMPRESSED
         ]
 
         # Decompress modules using distributed or sequential
