@@ -7,7 +7,7 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.nn as nn
-from compressed_tensors import ModelCompressor
+from compressed_tensors import ModelCompressor, compress_module
 from compressed_tensors.quantization import (
     QuantizationArgs,
     QuantizationConfig,
@@ -72,6 +72,33 @@ class TwoLayerModel(nn.Module):
         x = self.layer1(x)
         x = self.layer2(x)
         return x
+
+
+@pytest.mark.unit
+@requires_gpu(2)
+@torchrun(world_size=2, init_dist=True)
+@torch.no_grad()
+def test_decompress_model_distributed_mixed_state():
+    torch.manual_seed(0)
+    model = TwoLayerModel()
+    setup_quantized_module(model.layer1)
+    setup_quantized_module(model.layer2)
+    compress_module(model.layer1)
+    expected_unpacked = {
+        name: tensor.clone() for name, tensor in model.layer2.state_dict().items()
+    }
+    compressor = ModelCompressor.from_pretrained_model(model)
+    compressor.add_decompress_hook(model)
+
+    compressor.decompress_model(model)
+
+    assert model.layer1.quantization_status == QuantizationStatus.DECOMPRESSED
+    assert model.layer1.weight.dtype == torch.float32
+    assert model.layer2.quantization_status == QuantizationStatus.FROZEN
+    torch.testing.assert_close(
+        model.layer2.state_dict(), expected_unpacked, rtol=0, atol=0
+    )
+    assert not hasattr(model, "ct_decompress_hook")
 
 
 @pytest.mark.unit
