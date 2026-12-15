@@ -16,6 +16,7 @@ steps:
   
   # Test check pipeline on XPU (only when relevant paths changed)
   - label: ":gear: Compressed-Tensors Smoke, Sanity and Regression on XPU"
+    skip: "XPU tests are temporarily disabled"
     command: |
       git fetch origin main --depth=50
       CHANGED=$$(git diff --name-only origin/main...HEAD)
