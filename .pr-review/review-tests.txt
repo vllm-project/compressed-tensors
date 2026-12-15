@@ -1,0 +1,52 @@
+FFFF.                                                                    [100%]
+=================================== FAILURES ===================================
+__________________ test_single_file_destination_counts_bytes ___________________
+.pr-review/test_pr_791_review.py:57: in test_single_file_destination_counts_bytes
+    assert metadata["total_size"] == (16 + 9) * 4
+E   assert 548 == ((16 + 9) * 4)
+----------------------------- Captured stderr call -----------------------------
+2026-12-01 20:51:20.635 | INFO     | compressed_tensors.utils.mtp:save_mtp_tensors_to_checkpoint:137 - Copied MTP weights from /tmp/pytest-of-Roderick-Wu/pytest-5/test_single_file_destination_c0/source to /tmp/pytest-of-Roderick-Wu/pytest-5/test_single_file_destination_c0/destination
+_______ test_existing_map_without_totals_does_not_report_partial_totals ________
+.pr-review/test_pr_791_review.py:66: in test_existing_map_without_totals_does_not_report_partial_totals
+    assert metadata == {"total_size": 100, "total_parameters": 25}
+E   AssertionError: assert {'total_param...tal_size': 36} == {'total_size'...rameters': 25}
+E     
+E     Differing items:
+E     {'total_parameters': 9} != {'total_parameters': 25}
+E     {'total_size': 36} != {'total_size': 100}
+E     Use -v to get more diff
+----------------------------- Captured stderr call -----------------------------
+2026-12-01 20:51:20.639 | INFO     | compressed_tensors.utils.mtp:save_mtp_tensors_to_checkpoint:137 - Copied MTP weights from /tmp/pytest-of-Roderick-Wu/pytest-5/test_existing_map_without_tota0/source to /tmp/pytest-of-Roderick-Wu/pytest-5/test_existing_map_without_tota0/destination
+____________ test_single_file_destination_supports_boolean_buffers _____________
+.pr-review/test_pr_791_review.py:79: in test_single_file_destination_supports_boolean_buffers
+    save_mtp_tensors_to_checkpoint(str(source), str(destination))
+src/compressed_tensors/utils/mtp.py:79: in save_mtp_tensors_to_checkpoint
+    safetensor_index = load_safetensor_index_data(dest_dir)
+                       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+src/compressed_tensors/utils/safetensors_load.py:457: in load_safetensor_index_data
+    total_size += get_torch_bit_depth(str_to_torch_dtype[dtype]) * numel
+                  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+src/compressed_tensors/utils/safetensors_load.py:480: in get_torch_bit_depth
+    return torch.iinfo(dtype).bits
+           ^^^^^^^^^^^^^^^^^^
+E   TypeError: torch.bool is not supported by torch.iinfo
+________________ test_source_with_nonstandard_safetensors_index ________________
+.pr-review/test_pr_791_review.py:87: in test_source_with_nonstandard_safetensors_index
+    save_mtp_tensors_to_checkpoint(str(source), str(destination))
+src/compressed_tensors/utils/mtp.py:58: in save_mtp_tensors_to_checkpoint
+    mtp_tensors = _fetch_and_save_prefix_tensors(
+src/compressed_tensors/utils/safetensors_load.py:676: in _fetch_and_save_prefix_tensors
+    filepath = cached_file(source_model, SAFE_WEIGHTS_NAME)
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+../llm-compressor/.venv/lib/python3.13/site-packages/transformers/utils/hub.py:370: in cached_file
+    file = cached_files(path_or_repo_id=path_or_repo_id, filenames=[filename], **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+../llm-compressor/.venv/lib/python3.13/site-packages/transformers/utils/hub.py:470: in cached_files
+    raise OSError(
+E   OSError: /tmp/pytest-of-Roderick-Wu/pytest-5/test_source_with_nonstandard_s0/source does not appear to have a file named model.safetensors. Checkout 'https://huggingface.co//tmp/pytest-of-Roderick-Wu/pytest-5/test_source_with_nonstandard_s0/source/tree/main' for available files.
+=========================== short test summary info ============================
+FAILED .pr-review/test_pr_791_review.py::test_single_file_destination_counts_bytes
+FAILED .pr-review/test_pr_791_review.py::test_existing_map_without_totals_does_not_report_partial_totals
+FAILED .pr-review/test_pr_791_review.py::test_single_file_destination_supports_boolean_buffers
+FAILED .pr-review/test_pr_791_review.py::test_source_with_nonstandard_safetensors_index
+4 failed, 1 passed in 3.91s

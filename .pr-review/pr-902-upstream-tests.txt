@@ -1,0 +1,16 @@
+...................................ss................................... [ 48%]
+........................................................................ [ 97%]
+....                                                                     [100%]
+=============================== warnings summary ===============================
+.venv/lib/python3.13/site-packages/torch/cuda/__init__.py:1174
+  /home/Roderick-Wu/repos/compressed-tensors/.venv/lib/python3.13/site-packages/torch/cuda/__init__.py:1174: UserWarning: Can't initialize NVML
+    raw_cnt = _raw_device_count_nvml()
+
+tests/test_entrypoints/convert/converters/test_autoawq.py::test_autoawq_converter_update_config_merges
+tests/test_entrypoints/convert/converters/test_chained_converters.py::test_config_chain_two_requantizers_merge
+tests/test_entrypoints/convert/converters/test_modelopt_nvfp4.py::test_modelopt_nvfp4_update_config_merges
+  /home/Roderick-Wu/repos/compressed-tensors/src/compressed_tensors/quantization/quant_config.py:335: UserWarning: Attempting to merge quantization configs. This is not a straightforward task and can lead to quantization configs that fail to load. For best results, use complex targets lists instead of complex ingore lists
+    warnings.warn(
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+146 passed, 2 skipped, 4 warnings in 0.43s

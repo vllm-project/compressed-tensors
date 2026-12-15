@@ -1,0 +1,59 @@
+..FFFFFF                                                                 [100%]
+=================================== FAILURES ===================================
+______ test_generalized_targets_keep_mixed_projection_precisions_separate ______
+.pr-review/test_pr_902_review.py:67: in test_generalized_targets_keep_mixed_projection_precisions_separate
+    assert f"{fp8_name}.weight" in converted, (converter.fp8_targets, converter.fp4_targets, {k: str(v.dtype) for k, v in converted.items()})
+E   AssertionError: (['re:.*model\\.layers\\.\\d+\\.ffn\\.experts\\.\\d+\\.w\\d+$'], ['re:.*model\\.layers\\.\\d+\\.ffn\\.experts\\.\\d+\\...ayers.0.ffn.experts.0.w2.weight_packed': 'torch.uint8', 'model.layers.0.ffn.experts.0.w2.weight_scale': 'torch.uint8'})
+E   assert 'model.layers.0.ffn.experts.0.w1.weight' in {'model.layers.0.ffn.experts.0.w1.weight_packed': tensor([[1., 1., 1.,  ..., 1., 1., 1.],\n        [1., 1., 1.,  ..., 1...7, 127],\n        [127, 127, 127, 127],\n        [127, 127, 127, 127],\n        [127, 127, 127, 127]], dtype=torch.uint8)}
+----------------------------- Captured stderr call -----------------------------
+2026-12-03 20:04:05.075 | INFO     | compressed_tensors.entrypoints.convert.converters.fp8:from_pretrained:98 - Detected 1 fp8 target pattern(s) and 1 fp4 target pattern(s)
+________________ test_fp8_uint8_exponent_scales_preserve_values ________________
+.pr-review/test_pr_902_review.py:79: in test_fp8_uint8_exponent_scales_preserve_values
+    torch.testing.assert_close(actual.float(), expected)
+E   AssertionError: Tensor-likes are not close!
+E   
+E   Mismatched elements: 16384 / 16384 (100.0%)
+E   Greatest absolute difference: 126.0 at index (0, 0) (up to 1e-05 allowed)
+E   Greatest relative difference: 126.0 at index (0, 0) (up to 1.3e-06 allowed)
+----------------------------- Captured stderr call -----------------------------
+2026-12-03 20:04:05.097 | INFO     | compressed_tensors.entrypoints.convert.converters.fp8:from_pretrained:98 - Detected 1 fp8 target pattern(s) and 0 fp4 target pattern(s)
+____________________ test_fp4_float_scales_preserve_values _____________________
+.pr-review/test_pr_902_review.py:91: in test_fp4_float_scales_preserve_values
+    torch.testing.assert_close(actual.float(), expected)
+E   AssertionError: Tensor-likes are not close!
+E   
+E   Mismatched elements: 16384 / 16384 (100.0%)
+E   Greatest absolute difference: 0.5 at index (0, 0) (up to 1e-05 allowed)
+E   Greatest relative difference: 0.3333333432674408 at index (0, 0) (up to 1.3e-06 allowed)
+----------------------------- Captured stderr call -----------------------------
+2026-12-03 20:04:05.115 | INFO     | compressed_tensors.entrypoints.convert.converters.fp8:from_pretrained:98 - Detected 0 fp8 target pattern(s) and 1 fp4 target pattern(s)
+_______________ test_static_activation_quantization_is_preserved _______________
+.pr-review/test_pr_902_review.py:102: in test_static_activation_quantization_is_preserved
+    assert scheme.input_activations.dynamic is False
+E   AssertionError: assert True is False
+E    +  where True = QuantizationArgs(num_bits=8, type='float', symmetric=True, group_size=128, strategy='group', block_structure=None, dynamic=True, actorder=None, scale_dtype=None, zp_dtype=torch.float8_e4m3fn, observer=None, observer_kwargs={}).dynamic
+E    +    where QuantizationArgs(num_bits=8, type='float', symmetric=True, group_size=128, strategy='group', block_structure=None, dynamic=True, actorder=None, scale_dtype=None, zp_dtype=torch.float8_e4m3fn, observer=None, observer_kwargs={}) = QuantizationScheme(targets=['re:.*proj$'], weights=QuantizationArgs(num_bits=8, type='float', symmetric=True, group_si...e, zp_dtype=torch.float8_e4m3fn, observer=None, observer_kwargs={}), output_activations=None, format='float-quantized').input_activations
+----------------------------- Captured stderr call -----------------------------
+2026-12-03 20:04:05.121 | INFO     | compressed_tensors.entrypoints.convert.converters.fp8:from_pretrained:98 - Detected 1 fp8 target pattern(s) and 0 fp4 target pattern(s)
+_______________ test_per_tensor_weight_quantization_is_preserved _______________
+.pr-review/test_pr_902_review.py:113: in test_per_tensor_weight_quantization_is_preserved
+    assert scheme.weights.strategy == QuantizationStrategy.TENSOR
+E   AssertionError: assert 'block' == <Quantization...SOR: 'tensor'>
+E     
+E     - tensor
+E     + block
+----------------------------- Captured stderr call -----------------------------
+2026-12-03 20:04:05.125 | INFO     | compressed_tensors.entrypoints.convert.converters.fp8:from_pretrained:98 - Detected 1 fp8 target pattern(s) and 0 fp4 target pattern(s)
+___________________ test_validate_rejects_untargeted_scales ____________________
+.pr-review/test_pr_902_review.py:118: in test_validate_rejects_untargeted_scales
+    with pytest.raises(ValueError):
+         ^^^^^^^^^^^^^^^^^^^^^^^^^
+E   Failed: DID NOT RAISE ValueError
+=========================== short test summary info ============================
+FAILED .pr-review/test_pr_902_review.py::test_generalized_targets_keep_mixed_projection_precisions_separate
+FAILED .pr-review/test_pr_902_review.py::test_fp8_uint8_exponent_scales_preserve_values
+FAILED .pr-review/test_pr_902_review.py::test_fp4_float_scales_preserve_values
+FAILED .pr-review/test_pr_902_review.py::test_static_activation_quantization_is_preserved
+FAILED .pr-review/test_pr_902_review.py::test_per_tensor_weight_quantization_is_preserved
+FAILED .pr-review/test_pr_902_review.py::test_validate_rejects_untargeted_scales
+6 failed, 2 passed in 2.75s
