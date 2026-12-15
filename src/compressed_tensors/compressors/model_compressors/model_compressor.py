@@ -25,7 +25,11 @@ from compressed_tensors.offload import (
     from_accelerate,
     is_distributed,
 )
-from compressed_tensors.quantization import QuantizationConfig, QuantizationStatus
+from compressed_tensors.quantization import (
+    QuantizationConfig,
+    QuantizationMetadata,
+    QuantizationStatus,
+)
 from compressed_tensors.quantization.utils.helpers import is_module_quantized
 from compressed_tensors.transform import TransformConfig
 from tqdm import tqdm
@@ -186,14 +190,22 @@ class ModelCompressor:
         # without requiring CT to handle quantized kernels
         self.add_decompress_hook(model)
 
-    def decompress_model(self, model: torch.nn.Module) -> None:
+    def decompress_model(
+        self, model: torch.nn.Module, leave_decompressed: bool = True
+    ) -> None:
         """
         Decompress the model's compressed parameters in memory.
 
-        Leave unpacked quantized modules unchanged, including layers added by a
-        subsequent quantization pass and layers already decompressed.
+        By default, retain quantization metadata and leave unpacked quantized
+        modules unchanged, including layers added by a subsequent quantization
+        pass and layers already decompressed.
 
         :param model: model whose parameters should be decompressed in place
+        :param leave_decompressed: if True, retain quantization metadata for
+            recompression. If False, remove quantization parameters, schemes,
+            status, and quantization forward wrappers from all quantized modules,
+            including already unpacked modules, and clear this compressor's
+            quantization config. Use False to prepare dense weights for requantization.
         """
         # when decompressing on load, must use ct offloading
         # because hf offloading does not support resaving.
@@ -212,15 +224,29 @@ class ModelCompressor:
         # Decompress modules using distributed or sequential
         if not is_distributed():
             for module in tqdm(modules, desc=desc):
-                decompress_module(module, self.force_compression_format)
+                decompress_module(
+                    module,
+                    self.force_compression_format,
+                    leave_decompressed=leave_decompressed,
+                )
         else:
             compress_fn = partial(
-                decompress_module, format=self.force_compression_format
+                decompress_module,
+                format=self.force_compression_format,
+                leave_decompressed=leave_decompressed,
             )
             replace_module_parallel(modules, compress_fn, desc=desc)
 
         # update config status to reflect decompression
-        if self.quantization_config is not None:
+        if not leave_decompressed:
+            # Already unpacked modules need cleanup without decoding their weights.
+            for module in model.modules():
+                if is_module_quantized(module):
+                    QuantizationMetadata.clear_quantization(module)
+                    if hasattr(module, "quantization_status"):
+                        del module.quantization_status
+            self.quantization_config = None
+        elif self.quantization_config is not None:
             self.quantization_config.quantization_status = (
                 QuantizationStatus.DECOMPRESSED
             )

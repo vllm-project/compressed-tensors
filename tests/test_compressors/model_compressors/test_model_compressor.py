@@ -11,12 +11,16 @@ import torch.distributed as dist
 import torch.nn as nn
 from compressed_tensors import ModelCompressor, compress_module
 from compressed_tensors.config import CompressionFormat
+from compressed_tensors.offload import offload_module
+from compressed_tensors.offload.module import unwrap_offload_forward
 from compressed_tensors.quantization import (
     QuantizationArgs,
     QuantizationConfig,
     QuantizationScheme,
     QuantizationStatus,
     apply_quantization_config,
+    initialize_module_for_quantization,
+    preset_name_to_scheme,
 )
 from compressed_tensors.transform import TransformConfig
 from tests.test_offload.conftest import torchrun
@@ -99,6 +103,84 @@ def create_quantization_scheme(
 
 class TestModelCompressorCompression:
     """Test compression and decompression functionality."""
+
+    @pytest.mark.parametrize("scheme_name", ["W8A16", "MXFP4A16"])
+    @pytest.mark.parametrize("already_decompressed", [False, True])
+    @pytest.mark.parametrize("offload_device", ["cpu", "disk"])
+    @torch.no_grad()
+    def test_decompress_model_can_clear_quantization_metadata(
+        self, tmp_path, scheme_name, already_decompressed, offload_device
+    ):
+        model = nn.Sequential(nn.Linear(128, 8, bias=False))
+        layer = model[0]
+        initialize_module_for_quantization(
+            layer, preset_name_to_scheme(scheme_name, targets=["Linear"])
+        )
+        layer.weight.fill_(0.25)
+        layer.weight_scale.fill_(0.125)
+        if hasattr(layer, "weight_zero_point"):
+            layer.weight_zero_point.zero_()
+        layer.quantization_status = QuantizationStatus.FROZEN
+        compressor = ModelCompressor.from_pretrained_model(model)
+        compressor.compress_model(model)
+        offload_module(
+            layer,
+            onload_device="cpu",
+            offload_device=offload_device,
+            **({"offload_dir": tmp_path} if offload_device == "disk" else {}),
+        )
+        if already_decompressed:
+            compressor.decompress_model(model)
+            assert layer.quantization_status == QuantizationStatus.DECOMPRESSED
+
+        compressor.decompress_model(model, leave_decompressed=False)
+
+        assert set(layer.state_dict()) == {"weight"}
+        assert not hasattr(layer, "quantization_scheme")
+        assert not hasattr(layer, "quantization_status")
+        with unwrap_offload_forward(layer):
+            assert not hasattr(layer.forward, "__wrapped__")
+        assert not hasattr(model, "ct_decompress_hook")
+        assert compressor.quantization_config is None
+        torch.testing.assert_close(layer.weight, torch.full_like(layer.weight, 0.25))
+        inputs = torch.ones(2, 128, dtype=layer.weight.dtype)
+        torch.testing.assert_close(
+            model(inputs), torch.full((2, 8), 32.0, dtype=inputs.dtype)
+        )
+        compressor.decompress_model(model, leave_decompressed=False)
+        assert set(layer.state_dict()) == {"weight"}
+
+    @pytest.mark.parametrize(
+        "unpacked_status",
+        [
+            QuantizationStatus.INITIALIZED,
+            QuantizationStatus.FROZEN,
+            QuantizationStatus.DECOMPRESSED,
+        ],
+    )
+    @torch.no_grad()
+    def test_decompress_model_clears_mixed_quantization_metadata(self, unpacked_status):
+        model = TwoLayerModel()
+        apply_quantization_config(model, create_quantization_config(bits=4))
+        for layer in (model.layer1, model.layer2):
+            layer.weight.fill_(0.25)
+            layer.weight_scale.fill_(0.125)
+            layer.weight_zero_point.zero_()
+        model.layer2.quantization_status = unpacked_status
+        expected = model.layer2.weight.clone()
+        compress_module(model.layer1)
+        compressor = ModelCompressor.from_pretrained_model(model)
+
+        compressor.decompress_model(model, leave_decompressed=False)
+
+        for layer in (model.layer1, model.layer2):
+            assert set(layer.state_dict()) == {"weight"}
+            assert not hasattr(layer, "quantization_scheme")
+            assert not hasattr(layer, "quantization_status")
+            with unwrap_offload_forward(layer):
+                assert not hasattr(layer.forward, "__wrapped__")
+        torch.testing.assert_close(model.layer2.weight, expected, rtol=0, atol=0)
+        assert compressor.quantization_config is None
 
     @pytest.mark.parametrize("trigger", ["explicit", "forward"])
     @pytest.mark.parametrize(

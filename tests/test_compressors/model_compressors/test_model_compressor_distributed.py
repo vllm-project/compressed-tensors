@@ -75,30 +75,40 @@ class TwoLayerModel(nn.Module):
 
 
 @pytest.mark.unit
-@requires_gpu(2)
 @torchrun(world_size=2, init_dist=True)
 @torch.no_grad()
 def test_decompress_model_distributed_mixed_state():
-    torch.manual_seed(0)
-    model = TwoLayerModel()
-    setup_quantized_module(model.layer1)
-    setup_quantized_module(model.layer2)
-    compress_module(model.layer1)
-    expected_unpacked = {
-        name: tensor.clone() for name, tensor in model.layer2.state_dict().items()
-    }
-    compressor = ModelCompressor.from_pretrained_model(model)
-    compressor.add_decompress_hook(model)
+    # Exercise both modes within one process group.
+    for leave_decompressed in (True, False):
+        torch.manual_seed(0)
+        model = TwoLayerModel()
+        setup_quantized_module(model.layer1)
+        setup_quantized_module(model.layer2)
+        compress_module(model.layer1)
+        expected_unpacked = {
+            name: tensor.clone() for name, tensor in model.layer2.state_dict().items()
+        }
+        compressor = ModelCompressor.from_pretrained_model(model)
+        compressor.add_decompress_hook(model)
 
-    compressor.decompress_model(model)
+        compressor.decompress_model(model, leave_decompressed=leave_decompressed)
 
-    assert model.layer1.quantization_status == QuantizationStatus.DECOMPRESSED
-    assert model.layer1.weight.dtype == torch.float32
-    assert model.layer2.quantization_status == QuantizationStatus.FROZEN
-    torch.testing.assert_close(
-        model.layer2.state_dict(), expected_unpacked, rtol=0, atol=0
-    )
-    assert not hasattr(model, "ct_decompress_hook")
+        assert model.layer1.weight.dtype == torch.float32
+        if leave_decompressed:
+            assert model.layer1.quantization_status == QuantizationStatus.DECOMPRESSED
+            assert model.layer2.quantization_status == QuantizationStatus.FROZEN
+        else:
+            for layer in (model.layer1, model.layer2):
+                assert set(layer.state_dict()) == {"weight"}
+                assert not hasattr(layer, "quantization_scheme")
+                assert not hasattr(layer, "quantization_status")
+            expected_unpacked = {"weight": expected_unpacked["weight"]}
+            assert compressor.quantization_config is None
+        torch.testing.assert_close(
+            model.layer2.state_dict(), expected_unpacked, rtol=0, atol=0
+        )
+        assert not hasattr(model, "ct_decompress_hook")
+        dist.barrier()
 
 
 @pytest.mark.unit
