@@ -822,14 +822,19 @@ class ModelOptConverter(Converter):
         """
         tensors = self.process(tensors)
 
+        kv_without_scheme = []
         orphans = []
         for name in tensors:
             module_name, _, param_name = name.rpartition(".")
             if self._is_ignored(module_name):
                 continue
-            if param_name in _SOURCE_QPARAMS or (
-                param_name in ("k_scale", "v_scale") and self.kv_cache_scheme is None
-            ):
+            if param_name in ("k_scale", "v_scale") and self.kv_cache_scheme is None:
+                # Without a kv_cache_scheme there is nothing to convert the
+                # scales to; leaving them behind would silently produce a
+                # checkpoint whose KV cache quantization is unaccounted for
+                kv_without_scheme.append(name)
+                continue
+            if param_name in _SOURCE_QPARAMS:
                 assignment = self._assignment_for(module_name)
                 # qparams must accompany their module's converted weight;
                 # thanks to get_dependencies a missing converted weight in the
@@ -839,6 +844,13 @@ class ModelOptConverter(Converter):
                 )
                 if not converted:
                     orphans.append(name)
+        if kv_without_scheme:
+            raise ValueError(
+                f"Found {len(kv_without_scheme)} k_scale/v_scale tensor(s) "
+                f"(e.g. {kv_without_scheme[:5]}) but no kv_cache_scheme was "
+                "passed; pass kv_cache_scheme to convert the KV cache scales, "
+                "or ignore the corresponding modules"
+            )
         if orphans:
             raise ValueError(
                 f"Found {len(orphans)} quantization param(s) without a quantized "
