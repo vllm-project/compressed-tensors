@@ -10,6 +10,7 @@ from compressed_tensors.quantization import (
     QuantizationConfig,
     QuantizationScheme,
     QuantizationStatus,
+    QuantizationType,
 )
 
 
@@ -312,6 +313,42 @@ def test_modelopt_nvfp4_validate_requires_weight_scales(
         ValueError, match=f"without corresponding {module}.{missing_converted_param}"
     ):
         ModelOptNvfp4Converter().validate(tensors)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("device", ["cpu", "meta"])
+def test_modelopt_nvfp4_validate_requires_kv_cache_scheme(
+    modelopt_nvfp4_tensors, device
+):
+    module = "model.layers.0.self_attn.q_proj"
+    tensors = {
+        name: tensor.to(device) for name, tensor in modelopt_nvfp4_tensors.items()
+    }
+    tensors[f"{module}.k_scale"] = torch.tensor(1.0, device=device)
+
+    with pytest.raises(ValueError, match="kv_cache_scheme"):
+        ModelOptNvfp4Converter().validate(tensors)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("device", ["cpu", "meta"])
+def test_modelopt_nvfp4_validate_converts_kv_scales_with_scheme(
+    modelopt_nvfp4_tensors, device
+):
+    module = "model.layers.0.self_attn.q_proj"
+    tensors = {
+        name: tensor.to(device) for name, tensor in modelopt_nvfp4_tensors.items()
+    }
+    tensors[f"{module}.k_scale"] = torch.tensor(1.0, device=device)
+    converter = ModelOptNvfp4Converter(
+        kv_cache_scheme=QuantizationArgs(
+            num_bits=8, dynamic=False, type=QuantizationType.FLOAT
+        )
+    )
+
+    result = converter.validate(tensors)
+
+    assert result[f"{module}.k_scale"].dtype == torch.bfloat16
 
 
 @pytest.mark.unit
