@@ -86,6 +86,7 @@ def cast_to_fp4(x: torch.Tensor) -> torch.Tensor:
     """
     sign = torch.sign(x)
     x = torch.abs(x)
+    # Each exact midpoint belongs to the E2M1 value with a zero mantissa bit.
     x[(x >= 0.0) & (x <= 0.25)] = 0.0
     x[(x > 0.25) & (x < 0.75)] = 0.5
     x[(x >= 0.75) & (x <= 1.25)] = 1.0
