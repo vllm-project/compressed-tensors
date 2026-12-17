@@ -378,12 +378,9 @@ def test_consolidate_module_names():
     (out,) = consolidate_module_names(
         ["layers.0.experts.0.gate_proj", "layers.1.experts.1.gate_proj"]
     )
-    assert (
-        out
-        == (
-            r"re:^(?:layers\.0\.experts\.0\.gate_proj"
-            r"|layers\.1\.experts\.1\.gate_proj)\Z"
-        )
+    assert out == (
+        r"re:^(?:layers\.0\.experts\.0\.gate_proj"
+        r"|layers\.1\.experts\.1\.gate_proj)\Z"
     )
 
 
