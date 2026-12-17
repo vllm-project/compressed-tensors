@@ -188,17 +188,16 @@ class TestManualModeParity:
         ids=["modelopt_nvfp4", "modelopt_general"],
     )
     def test_nvfp4_get_dependencies_parity(self, converter):
-        deps = converter.get_dependencies("model.layer0.mlp.down_proj.weight")
+        deps = converter.get_dependencies("model.layer0.mlp.down_proj.weight_scale")
         assert deps == {
             "model.layer0.mlp.down_proj.input_scale",
-            "model.layer0.mlp.down_proj.weight_scale",
+            "model.layer0.mlp.down_proj.weight",
             "model.layer0.mlp.down_proj.weight_scale_2",
         }
+        assert converter.get_dependencies("model.layer0.mlp.down_proj.weight") == set()
         assert (
-            converter.get_dependencies("model.layer0.mlp.down_proj.weight_scale")
-            == set()
+            converter.get_dependencies("model.layer0.mlp.up_proj.weight_scale") == set()
         )
-        assert converter.get_dependencies("model.layer0.mlp.up_proj.weight") == set()
 
     @pytest.mark.unit
     @pytest.mark.parametrize(
@@ -526,21 +525,27 @@ class TestMixedPrecisionConfig:
 
     @pytest.mark.unit
     def test_get_dependencies_per_module_algo(self, converter):
-        assert converter.get_dependencies("model.layers.0.mlp.up_proj.weight") == {
+        assert converter.get_dependencies(
+            "model.layers.0.mlp.up_proj.weight_scale"
+        ) == {
             "model.layers.0.mlp.up_proj.input_scale",
-            "model.layers.0.mlp.up_proj.weight_scale",
+            "model.layers.0.mlp.up_proj.weight",
             "model.layers.0.mlp.up_proj.weight_scale_2",
         }
-        assert converter.get_dependencies("lm_head.weight") == {
-            "lm_head.weight_scale",
+        assert converter.get_dependencies("lm_head.weight_scale") == {
+            "lm_head.weight",
             "lm_head.input_scale",
         }
+        # the weight is the scale's dependency, not the other way around
+        assert converter.get_dependencies("lm_head.weight") == set()
         # kv cache scales are not dependencies: they convert standalone
         # (dtype cast only) and may be absent for layers whose KV cache was
         # not calibrated
-        assert converter.get_dependencies("model.layers.0.self_attn.k_proj.weight") == {
+        assert converter.get_dependencies(
+            "model.layers.0.self_attn.k_proj.weight_scale"
+        ) == {
             "model.layers.0.self_attn.k_proj.input_scale",
-            "model.layers.0.self_attn.k_proj.weight_scale",
+            "model.layers.0.self_attn.k_proj.weight",
             "model.layers.0.self_attn.k_proj.weight_scale_2",
         }
         # unquantized modules have no dependencies
@@ -669,13 +674,15 @@ class TestContainerEntries:
     @pytest.mark.unit
     def test_container_entry_dependencies(self, converter):
         module = "model.layers.1.mixer.experts.5.up_proj"
-        assert converter.get_dependencies(f"{module}.weight") == {
+        assert converter.get_dependencies(f"{module}.weight_scale") == {
             f"{module}.input_scale",
-            f"{module}.weight_scale",
+            f"{module}.weight",
             f"{module}.weight_scale_2",
         }
         # a module which is neither an entry nor below one has no assignment
-        assert converter.get_dependencies("model.layers.1.mlp.gate.weight") == set()
+        assert (
+            converter.get_dependencies("model.layers.1.mlp.gate.weight_scale") == set()
+        )
 
     @pytest.mark.unit
     def test_container_entry_config_target(self, converter, expert_tensors):
