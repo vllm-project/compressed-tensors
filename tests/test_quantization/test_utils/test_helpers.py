@@ -112,6 +112,30 @@ def test_compute_dynamic_scales_and_zp_group(shape, group_size, exp_shape):
     assert zp.shape == exp_shape
 
 
+@pytest.mark.parametrize(
+    "shape,exp_shape",
+    [
+        ((8,), torch.Size([1])),
+        ((4, 8), torch.Size([4, 1])),
+        ((2, 4, 8), torch.Size([2, 4, 1])),
+        ((1, 2, 4, 8), torch.Size([1, 2, 4, 1])),
+    ],
+)
+def test_compute_dynamic_scales_and_zp_token(shape, exp_shape):
+    """
+    Dynamic token quantization should always reduce over the last (feature)
+    dimension regardless of leading batch/token axes.
+    """
+    value = torch.randn(*shape)
+    args = QuantizationArgs(
+        strategy=QuantizationStrategy.TOKEN,
+        dynamic=True,
+    )
+    scale, zp = compute_dynamic_scales_and_zp(value, args, module=torch.nn.Module())
+    assert scale.shape == exp_shape
+    assert zp.shape == exp_shape
+
+
 # Tests for block quantization padding utilities
 
 

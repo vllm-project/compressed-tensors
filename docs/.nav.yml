@@ -1,5 +1,7 @@
 nav:
   - Home: index.md
   - Getting Started: getting-started/install.md
+  - Quantization:
+    - LUT-B codebook quantization: quantization/lut-b.md
   - API Reference:
     - api/*

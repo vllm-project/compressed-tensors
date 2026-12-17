@@ -57,6 +57,10 @@ def load_offloaded_model(
         # Rank 0 does loading, other ranks init on meta device
         if not is_source_process():
             kwargs["device_map"] = "meta"
+            # Hub kernels require an execution device; these ranks only receive
+            # weights after loading the model structure on meta.
+            if hasattr(PreTrainedModel, "set_use_kernels"):
+                kwargs["use_kernels"] = False
 
         # Intercept `disk`: load the entire model on disk, error if max_memory is set
         elif kwargs["device_map"] == "disk":
@@ -195,6 +199,9 @@ def _estimate_tensor_count(
         if k not in ("device_map", "max_memory", "offload_folder")
     }
     meta_kwargs.setdefault("tie_word_embeddings", False)
+    # This model is only used for sizing, so it never needs executable kernels.
+    if hasattr(PreTrainedModel, "set_use_kernels"):
+        meta_kwargs["use_kernels"] = False
     try:
         with as_single_threaded():
             meta_model = original_from_pretrained(

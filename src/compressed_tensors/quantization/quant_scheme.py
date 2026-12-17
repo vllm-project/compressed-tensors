@@ -13,6 +13,7 @@ from compressed_tensors.quantization.quant_args import (
     QuantizationStrategy,
     QuantizationType,
 )
+from compressed_tensors.quantization.utils.lut_b import is_lut_b_quantization
 from pydantic import BaseModel, ConfigDict, model_validator
 
 
@@ -47,7 +48,26 @@ class QuantizationScheme(BaseModel, use_enum_values=True):
         inputs = model.input_activations
         outputs = model.output_activations
         weights = model.weights
-        format = model.format
+        compression_format = model.format
+
+        if any(
+            args is not None and args.type == QuantizationType.CODEBOOK
+            for args in (inputs, outputs)
+        ):
+            raise ValueError("Codebook quantization is only supported for weights")
+
+        if weights is not None and weights.type == QuantizationType.CODEBOOK:
+            if not is_lut_b_quantization(weights):
+                raise ValueError(
+                    "Codebook weights currently require the LUT-B contract: "
+                    "num_bits=3, strategy='block', a 2D block_structure, and "
+                    "scale_dtype=None or torch.uint8 (E8M0); sub_block_structure "
+                    "must divide block_structure"
+                )
+            if compression_format not in (None, CompressionFormat.lut_b):
+                raise ValueError("LUT-B codebook weights must use the lut-b format")
+        elif compression_format == CompressionFormat.lut_b:
+            raise ValueError("The lut-b format requires LUT-B codebook weights")
 
         if inputs is not None:
             if inputs.strategy not in (
@@ -166,6 +186,34 @@ def is_preset_scheme(name: str) -> bool:
 
 
 UNQUANTIZED = dict()
+
+# LUT-B codebooks store normalized E4M3 values and one E8M0 range scale per tile.
+LUTB = dict(
+    weights=QuantizationArgs(
+        num_bits=3,
+        type=QuantizationType.CODEBOOK,
+        strategy=QuantizationStrategy.BLOCK,
+        block_structure=[8, 64],
+        scale_dtype=torch.uint8,
+        symmetric=True,
+        dynamic=False,
+    )
+)
+
+# One E8M0 scale per output channel per 32 K values, matching the native
+# block32 LUT-B scale layout: one 1x32 scale block inside each 8x64 tile.
+LUTB_BLOCK32 = dict(
+    weights=QuantizationArgs(
+        num_bits=3,
+        type=QuantizationType.CODEBOOK,
+        strategy=QuantizationStrategy.BLOCK,
+        block_structure=[8, 64],
+        sub_block_structure=[1, 32],
+        scale_dtype=torch.uint8,
+        symmetric=True,
+        dynamic=False,
+    )
+)
 
 NVFP4A16 = dict(
     weights=QuantizationArgs(
@@ -466,6 +514,8 @@ FP8_BLOCK = dict(
 PRESET_SCHEMES: dict[str, dict] = {
     # Unquantized (no-op)
     "UNQUANTIZED": UNQUANTIZED,
+    "LUTB": LUTB,
+    "LUTB_BLOCK32": LUTB_BLOCK32,
     # Special-cased integer schemes
     "W4A16_ASYM": W4A16_ASYM,
     "W8A8": INT8_W8A8,

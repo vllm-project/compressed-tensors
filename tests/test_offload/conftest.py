@@ -115,7 +115,8 @@ def torchrun(
     This decorator automatically spawns torchrun when the test is run with regular
     pytest.
     When running under torchrun (detected via TORCHELASTIC_RUN_ID env var), it
-    optionally initializes the distributed process group before running the test.
+    optionally initializes the distributed process group before running the test
+    and destroys any initialized process group afterward.
 
     Usage:
         @pytest.mark.unit
@@ -141,9 +142,13 @@ def torchrun(
         def wrapper(*args, **kwargs):
             # We're running in a torchrun subprocess: optionally init then run the test
             if "TORCHELASTIC_RUN_ID" in os.environ:
-                if init_dist:
-                    _init_test_dist(world_size)
-                return func(*args, **kwargs)
+                try:
+                    if init_dist:
+                        _init_test_dist(world_size)
+                    return func(*args, **kwargs)
+                finally:
+                    if dist.is_initialized():
+                        dist.destroy_process_group()
 
             # First time calling in the main process:
             # trigger torchrun with this function as the pytest target

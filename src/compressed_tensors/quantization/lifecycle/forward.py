@@ -4,6 +4,7 @@
 from functools import wraps
 
 import torch
+from compressed_tensors.quantization.lifecycle.codebook import codebook_fake_quantize
 from compressed_tensors.quantization.lifecycle.forward_helpers import (
     _apply_quantize_op,
     _process_block,
@@ -13,6 +14,7 @@ from compressed_tensors.quantization.quant_args import (
     DynamicType,
     QuantizationArgs,
     QuantizationStrategy,
+    QuantizationType,
 )
 from compressed_tensors.quantization.quant_config import QuantizationStatus
 from compressed_tensors.quantization.quant_scheme import QuantizationScheme
@@ -43,11 +45,11 @@ def quantize(
     global_scale: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """
-    Quantize the input tensor x using the QuantizationStrategy specified in args.
-    Quantization can be done per tensor, channel, token or group. For group
-    quantization, the group_size must be divisible by the column size. The input scale
-    and zero_points are reshaped to support vectorization (Assumes 1 is the
-    channel dimension)
+    Quantize ``x`` using affine quantization parameters and the strategy in ``args``.
+    Supported strategies include tensor, channel, token, group, tensor-group, block,
+    and attention-head quantization. Group-based quantization requires the final input
+    dimension to be divisible by ``group_size``. Codebook formats use
+    :func:`codebook_quantize` instead.
 
     :param x: Input tensor
     :param scale: scale tensor
@@ -55,8 +57,14 @@ def quantize(
     :param args: quantization args dictating how to quantize x
     :param dtype: optional dtype to cast the quantized output to
     :param global_scale: optional constant to scale the quantization scale during QDQ
-    :return: fake quantized tensor
+    :return: quantized tensor
     """
+
+    if args.type == QuantizationType.CODEBOOK:
+        raise ValueError(
+            "Codebook quantization produces indices and a codebook; "
+            "use codebook_quantize instead"
+        )
 
     return _process_quantization(
         x=x,
@@ -80,10 +88,10 @@ def dequantize(
     global_scale: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """
-    Dequantize a quantized input tensor x_q based on the strategy specified in args. If
-    args is not provided, the strategy will be inferred.
+    Dequantize a quantized input tensor ``x_q`` using the strategy specified in
+    ``args``. The quantization arguments must be provided explicitly.
 
-    :param x: quantized input tensor
+    :param x_q: quantized input tensor
     :param scale: scale tensor
     :param zero_point: zero point tensor
     :param args: quantization args used to quantize x_q
@@ -93,6 +101,12 @@ def dequantize(
     """
     if args is None:
         raise ValueError("Infering qargs from shape is no longer supported")
+
+    if args.type == QuantizationType.CODEBOOK:
+        raise ValueError(
+            "Generic dequantize supports affine quantization only; "
+            "use codebook_dequantize for codebook formats"
+        )
 
     if dtype is None:
         dtype = scale.dtype
@@ -118,11 +132,11 @@ def fake_quantize(
     global_scale: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """
-    Fake quantize the input tensor x by quantizing then dequantizing with
-    the QuantizationStrategy specified in args. Quantization can be done per tensor,
-    channel, token or group. For group quantization, the group_size must be divisible
-    by the column size. The input scale  and zero_points are reshaped to support
-    vectorization (Assumes 1 is the channel dimension)
+    Fake-quantize ``x`` by applying affine quantization and then dequantization with
+    the strategy specified in ``args``. Supported strategies include tensor, channel,
+    token, group, tensor-group, block, and attention-head quantization. Group-based
+    quantization requires the final input dimension to be divisible by ``group_size``.
+    Codebook formats use :func:`codebook_fake_quantize` instead.
 
     :param x: Input tensor
     :param scale: scale tensor
@@ -131,6 +145,12 @@ def fake_quantize(
     :param global_scale: optional constant to scale the quantization scale during QDQ
     :return: fake quantized tensor
     """
+    if args.type == QuantizationType.CODEBOOK:
+        raise ValueError(
+            "Generic fake_quantize supports affine quantization only; "
+            "use codebook_fake_quantize for codebook formats"
+        )
+
     return _process_quantization(
         x=x,
         scale=scale,
@@ -272,6 +292,23 @@ def forward_quantize(
         # skip quantization
         return value
 
+    if args.type == QuantizationType.CODEBOOK:
+        if base_name != "weight":
+            raise ValueError("Codebook quantization is only supported for weights")
+        codebooks = getattr(module, "weight_codebook", None)
+        scales = getattr(module, "weight_scale", None)
+        if codebooks is None or scales is None:
+            raise ValueError(
+                "Codebook qparams are not initialized; fit them in a codebook "
+                "observer and attach weight_codebook and weight_scale before "
+                "fake quantization"
+            )
+        return codebook_fake_quantize(
+            value,
+            codebooks,
+            scales,
+            args,
+        )
     global_scale = getattr(module, f"{base_name}_global_scale", None)
 
     if args.dynamic in (True, DynamicType.LOCAL):

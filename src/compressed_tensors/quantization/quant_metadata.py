@@ -36,6 +36,7 @@ class QuantizationMetadata:
                 "scale",
                 "shape",
                 "zero_point",
+                "codebook",
             )
         ]
 

@@ -52,17 +52,18 @@ def load_pretrained_quantization_parameters(
     load_weight_qparams: bool = False,
 ):
     """
-    Loads the quantization parameters (scale and zero point) from model_name_or_path to
-    a model that has already been initialized with a quantization config.
+    Loads affine quantization parameters (scale and zero point) from
+    ``model_name_or_path`` into a model that has already been initialized with a
+    quantization config. Codebook parameters are not loaded by this helper.
 
-    NOTE: Will always load inputs/output parameters. Will conditioanlly load weight
-    parameters, if load_weight_qparams is set to True.
+    Input and output parameters are loaded when their schemes are present. Weight
+    parameters are loaded only when ``load_weight_qparams`` is True.
 
     :param model: model to load pretrained quantization parameters to
-    :param model_name_or_path: Hugging Face stub or local folder containing a quantized
-        model, which is used to load quantization parameters
-    :param load_weight_qparams: whether or not the weight quantization parameters
-        should be loaded
+    :param model_name_or_path: Hugging Face model ID or local folder containing a
+        quantized model with affine quantization parameters
+    :param load_weight_qparams: whether affine weight scales and zero points should be
+        loaded
     """
     model_path = get_safetensors_folder(model_name_or_path)
     mapping = get_quantization_parameter_to_path_mapping(model_path)
@@ -211,13 +212,13 @@ def _load_quant_args_from_mapping(
 ):
     # TODO: skip update and just register here, don't do it in initialize
     """
-    Loads scale and zero point from a state_dict into the specified module
+    Loads an affine scale and zero point from a checkpoint into the specified module.
+    If the checkpoint has no zero point, a zero tensor is used.
 
-    :param base_name: quantization target, one of: weights, input_activations or
-    output_activations
-    :param module_name: pytorch module name to look up in state_dict
-    :module: pytorch module associated with module_name
-    :mapping: mapping to search fetch paths on disk for a given parameter
+    :param base_name: quantization target name: ``weight``, ``input``, or ``output``
+    :param module_name: PyTorch module name to look up in the checkpoint
+    :param module: PyTorch module associated with ``module_name``
+    :param mapping: mapping from parameter names to checkpoint file paths
     """
     scale_name = f"{base_name}_scale"
     zp_name = f"{base_name}_zero_point"

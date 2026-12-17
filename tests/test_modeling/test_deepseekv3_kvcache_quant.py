@@ -91,5 +91,5 @@ def test_apply_config_detects_deepseekv3_attention_and_hooks():
         impl.register_forward_pre_hook(_k_pre_hook, with_kwargs=True)
         impl.register_forward_pre_hook(_v_pre_hook, with_kwargs=True)
 
-    model(**inputs, use_cache=True)
+    model.model(**inputs, use_cache=True)
     assert all(q_called) and all(k_called) and all(v_called)

@@ -146,6 +146,76 @@ def test_patch_forwards_positional_args(mock_from_accelerate):
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("source_rank", [True, False])
+@pytest.mark.parametrize("use_kernels", [None, False, True])
+def test_meta_load_disables_kernels(source_rank, use_kernels):
+    received = {}
+
+    class FakeModel:
+        @classmethod
+        def from_pretrained(cls, *args, **kwargs):
+            received.update(kwargs)
+            # Reproduce the hub-kernels failure without a checkpoint or GPUs.
+            if kwargs["device_map"] == "meta" and kwargs.get("use_kernels", True):
+                raise ValueError("Unsupported device type 'meta'")
+            return MagicMock()
+
+    kwargs = {} if use_kernels is None else {"use_kernels": use_kernels}
+    with (
+        patch.object(load_module, "is_source_process", return_value=source_rank),
+        patch.object(load_module, "from_accelerate"),
+        patch.object(load_module.PreTrainedModel, "set_use_kernels", create=True),
+        load_offloaded_model(FakeModel),
+    ):
+        FakeModel.from_pretrained("org/model", device_map="cpu", **kwargs)
+
+    assert received["device_map"] == ("cpu" if source_rank else "meta")
+    if source_rank:
+        assert {k: v for k, v in received.items() if k == "use_kernels"} == kwargs
+    else:
+        assert received["use_kernels"] is False
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("supports_kernels", [True, False])
+def test_meta_load_kernel_compatibility(supports_kernels):
+    model = torch.nn.Linear(4, 2, device="meta")
+    loader = MagicMock(return_value=model)
+    with patch.object(load_module, "PreTrainedModel", new=type("Model", (), {})):
+        if supports_kernels:
+            load_module.PreTrainedModel.set_use_kernels = MagicMock()
+
+        assert load_module._estimate_tensor_count(
+            loader,
+            "org/model",
+            device_map="auto",
+            max_memory={"cpu": 100},
+            offload_folder="unused",
+            dtype=torch.float16,
+        ) == (2, 40)
+        expected = {
+            "device_map": "meta",
+            "tie_word_embeddings": False,
+            "dtype": torch.float16,
+        }
+        if supports_kernels:
+            expected["use_kernels"] = False
+        loader.assert_called_once_with("org/model", **expected)
+
+        loader.reset_mock()
+        fake_model = type("FakeModel", (), {"from_pretrained": loader})
+        with (
+            patch.object(load_module, "is_source_process", return_value=False),
+            patch.object(load_module, "from_accelerate"),
+            load_offloaded_model(fake_model),
+        ):
+            fake_model.from_pretrained("org/model", device_map="cpu")
+        forwarded = loader.call_args.kwargs
+        assert forwarded["device_map"] == "meta"
+        assert ("use_kernels" in forwarded) == supports_kernels
+
+
+@pytest.mark.unit
 @patch("compressed_tensors.offload.load.from_accelerate")
 def test_patch_disk_device_map_uses_empty_max_memory(mock_from_accelerate):
     """`device_map="disk"` must load with `device_map="auto"` and `max_memory={}`."""

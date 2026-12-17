@@ -108,10 +108,10 @@ config = QuantizationConfig(
     config_groups={"MXFP4": ["Linear"]},
     ignore=["lm_head"],
 )
-# Apply the config to the model. This step uses the config to define
-# the quantization parameters (such as the scales) for the targeted layers
-# and attaches a QuantizationScheme which defines how the weights and activations
-# should be quantized (e.g number of bits, group or block sizes, etc)
+# Apply the config to the model. This allocates quantization-parameter storage and
+# attaches a QuantizationScheme describing how the weights and activations should be
+# quantized (for example, bit width and group or block sizes). It does not calculate
+# parameter values; this example computes the weight scales below.
 apply_quantization_config(model, config)
 
 # Compute weight scales using round-to-nearest quantization
