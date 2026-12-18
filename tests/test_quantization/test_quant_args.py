@@ -5,9 +5,11 @@ import pytest
 import torch
 from compressed_tensors.quantization import (
     ActivationOrdering,
+    GlobalScaleType,
     QuantizationArgs,
     QuantizationStrategy,
     QuantizationType,
+    ScaleFormat,
     round_to_quantized_type_dtype,
 )
 from compressed_tensors.quantization.utils import calculate_qparams
@@ -297,3 +299,42 @@ def test_calculate_qparams_bfloat16_with_float32_scale_dtype():
     expected = (torch.tensor([[2.0], [4.0]]) / 127.5).to(torch.bfloat16)
     assert torch.equal(scales, expected)
     assert torch.equal(zero_points, torch.zeros_like(zero_points, dtype=torch.int8))
+
+
+def test_ue5m3_scale_arguments_round_trip():
+    args = QuantizationArgs(
+        num_bits=4,
+        type=QuantizationType.FLOAT,
+        strategy=QuantizationStrategy.TENSOR_GROUP,
+        group_size=16,
+        scale_format=ScaleFormat.UE5M3,
+        global_scale=GlobalScaleType.NONE,
+    )
+
+    assert args.scale_dtype == torch.uint8
+    serialized = args.model_dump()
+    assert serialized["scale_format"] == "ue5m3"
+    assert serialized["global_scale"] == "none"
+    assert serialized["scale_dtype"] == "torch.uint8"
+    assert QuantizationArgs.model_validate(serialized) == args
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    (
+        {"group_size": 32},
+        {"scale_dtype": torch.float8_e4m3fn},
+        {"strategy": QuantizationStrategy.GROUP},
+    ),
+)
+def test_ue5m3_scale_arguments_validation(kwargs):
+    base = {
+        "num_bits": 4,
+        "type": QuantizationType.FLOAT,
+        "strategy": QuantizationStrategy.TENSOR_GROUP,
+        "group_size": 16,
+        "scale_format": ScaleFormat.UE5M3,
+    }
+    base.update(kwargs)
+    with pytest.raises(ValidationError):
+        QuantizationArgs(**base)
