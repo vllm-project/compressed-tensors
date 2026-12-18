@@ -7,6 +7,7 @@ import pytest
 import torch
 from compressed_tensors.quantization.lifecycle.forward import (
     _process_quantization,
+    dequantize,
     fake_quantize,
     forward_quantize,
     set_forward_quantized,
@@ -1246,3 +1247,47 @@ def test_calculate_range_memoized_on_field_values():
     q_min_8, q_max_8 = calculate_range(QuantizationArgs(num_bits=8, type="int"), device)
     assert q_min_8.item() == -128.0
     assert q_max_8.item() == 127.0
+
+
+@pytest.mark.parametrize(
+    "args,scale",
+    [
+        (
+            QuantizationArgs(num_bits=8, type="int", strategy="tensor"),
+            torch.tensor([0.01]),
+        ),
+        (
+            QuantizationArgs(num_bits=8, type="int", strategy="channel"),
+            torch.rand(64, 1) * 0.01 + 0.001,
+        ),
+        (
+            QuantizationArgs(num_bits=8, type="int", strategy="token", dynamic=True),
+            torch.rand(64, 1) * 0.01 + 0.001,
+        ),
+        (
+            QuantizationArgs(
+                num_bits=8, type="int", strategy="block", block_structure=[32, 64]
+            ),
+            torch.rand(2, 2) * 0.01 + 0.001,
+        ),
+        (
+            QuantizationArgs(num_bits=8, type="int", strategy="group", group_size=32),
+            torch.rand(64, 4) * 0.01 + 0.001,
+        ),
+    ],
+)
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_dequantize_casts_to_requested_dtype(args, scale, dtype):
+    """
+    `dequantize(..., dtype=...)` returns the requested dtype for every strategy,
+    not only for group strategies, and matches dequantizing in the scale's dtype
+    and then casting
+    """
+    x_q = torch.randint(-128, 128, (64, 128), dtype=torch.int8)
+
+    expected = dequantize(x_q, scale, args=args)
+    assert expected.dtype == scale.dtype
+
+    output = dequantize(x_q, scale, args=args, dtype=dtype)
+    assert output.dtype == dtype
+    assert torch.equal(output, expected.to(dtype))
