@@ -2,7 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import torch
-from compressed_tensors.compressors.base import BaseCompressor
+from compressed_tensors.compressors.base import (
+    COMPRESSIBLE_MODULE_TYPES,
+    BaseCompressor,
+)
 from compressed_tensors.config import CompressionFormat
 from compressed_tensors.quantization import (
     QuantizationScheme,
@@ -77,7 +80,7 @@ class LutBCompressor(BaseCompressor):
         scheme: QuantizationScheme,
     ) -> bool:
         return (
-            module_type is torch.nn.Linear
+            issubclass(module_type, COMPRESSIBLE_MODULE_TYPES)
             and scheme.weights is not None
             and is_lut_b_quantization(scheme.weights)
         )

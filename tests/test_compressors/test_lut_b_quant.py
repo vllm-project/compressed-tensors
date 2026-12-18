@@ -82,10 +82,21 @@ def test_lut_b_qdq_linear_forward_uses_precomputed_codebook():
     torch.testing.assert_close(output, F.linear(inputs, expected_weight))
 
 
-def test_lut_b_compressor_uses_canonical_checkpoint_tensors():
+@pytest.mark.parametrize(
+    "layer_type",
+    [
+        torch.nn.Linear,
+        torch.nn.Embedding,
+        torch.nn.modules.linear.NonDynamicallyQuantizableLinear,
+    ],
+)
+def test_lut_b_compressor_uses_canonical_checkpoint_tensors(layer_type):
     torch.manual_seed(2)
-    layer = torch.nn.Linear(128, 16, bias=False, dtype=torch.bfloat16)
-    scheme = preset_name_to_scheme("LUTB", ["Linear"])
+    if layer_type is torch.nn.Embedding:
+        layer = layer_type(16, 128, dtype=torch.bfloat16)
+    else:
+        layer = layer_type(128, 16, bias=False, dtype=torch.bfloat16)
+    scheme = preset_name_to_scheme("LUTB", [layer_type.__name__])
     initialize_module_for_quantization(layer, scheme)
     _set_lut_b_qparams(layer, scheme)
 
