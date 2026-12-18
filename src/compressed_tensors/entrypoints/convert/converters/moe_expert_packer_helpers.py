@@ -3,8 +3,10 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 
+from compressed_tensors.utils.consolidate import consolidate_module_names
 from compressed_tensors.utils.moe import find_expert_index
 from safetensors import safe_open
 
@@ -107,26 +109,63 @@ def repack_ignore(ignore: list[str]) -> list[str]:
     return result
 
 
-def repack_target(target: str, fuse_gate_up: bool) -> str:
+def repack_target(
+    target: str,
+    fuse_gate_up: bool,
+    pack_module: dict[str, str] | None = None,
+    all_modules: list[str] | None = None,
+) -> list[str]:
     """
-    Rewrite an exact per-expert-module target to its packed name: the expert-index
-    segment is dropped and, when fusing, ``gate_proj``/``up_proj`` map to the
-    fused ``gate_up_proj``. Regex (``re:``) and non-expert targets pass through
-    unchanged.
+    Rewrite a per-expert-module target to its packed name(s).
+
+    Exact targets drop the expert-index segment and, when fusing, map
+    ``gate_proj``/``up_proj`` to the fused ``gate_up_proj``; non-expert targets
+    pass through unchanged. A single-element list is always returned for exact
+    targets.
+
+    Regex (``re:``) targets that match any of the per-expert modules being
+    packed are rewritten: the matched expert modules are mapped to their packed
+    module names and consolidated via :func:`consolidate_module_names` (a
+    rectangle of numeric indexes, e.g. layer indices, collapses into a single
+    anchored regex; anything else stays a literal or an alternation). Any
+    other modules the regex matched are consolidated the same way and appended,
+    so the rewritten config covers exactly the same non-expert modules as
+    before. Regex targets that match no expert module pass through unchanged.
+    When ``pack_module`` is not provided (e.g. manually constructed
+    converters), regex targets always pass through unchanged. When
+    ``all_modules`` is not provided, the original regex is kept alongside the
+    new packed target, since the modules it may cover cannot be determined.
     """
     if target.startswith("re:"):
-        return target
+        if not pack_module:
+            return [target]
+        pattern = re.compile(target[len("re:") :])
+        matched = [module for module in pack_module if pattern.match(module)]
+        if not matched:
+            return [target]
+        packed = list(dict.fromkeys(pack_module[module] for module in matched))
+        new_targets = consolidate_module_names(packed)
+        if all_modules is not None:
+            others = [
+                module
+                for module in all_modules
+                if module not in pack_module and pattern.match(module)
+            ]
+            new_targets += consolidate_module_names(others)
+        else:
+            new_targets.append(target)
+        return new_targets
     parts = target.split(".")
     found = find_expert_index(parts)
     if found is None:
-        return target
+        return [target]
     del parts[found[0]]
     if fuse_gate_up:
         for proj in (GATE_PROJ, UP_PROJ):
             replaced = replace_segment(".".join(parts), proj, GATE_UP_PROJ)
             if replaced is not None:
-                return replaced
-    return ".".join(parts)
+                return [replaced]
+    return [".".join(parts)]
 
 
 def validate_linearized(groups, weight_map, model_files):

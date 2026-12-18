@@ -346,3 +346,174 @@ def test_already_packed_raises(tmp_path):
 
     with pytest.raises(ValueError, match="already"):
         MoEExpertPacker.from_pretrained(str(tmp_path))
+
+
+@pytest.mark.unit
+def test_consolidate_module_names():
+    from compressed_tensors.utils.consolidate import consolidate_module_names
+
+    # single name stays a literal
+    assert consolidate_module_names(["lm_head"]) == ["lm_head"]
+
+    # a rectangle of numeric indexes collapses into one anchored regex naming
+    # exactly the indexes present
+    (out,) = consolidate_module_names(
+        [f"model.layers.{i}.mlp.experts.gate_up_proj" for i in range(40)]
+    )
+    assert (
+        out
+        == r"re:^model\.layers\.(?:0|1|2|3|4|5|6|7|8|9|10|11|12|13|14|15|16|17|18|19|"
+        r"20|21|22|23|24|25|26|27|28|29|30|31|32|33|34|35|36|37|38|39)"
+        r"\.mlp\.experts\.gate_up_proj\Z"
+    )
+
+    # a full rectangle over two numeric columns compresses both
+    (out,) = consolidate_module_names(
+        [f"layers.{layer}.experts.{e}.gate_proj" for layer in (0, 1) for e in (0, 1)]
+    )
+    assert out == r"re:^layers\.(?:0|1)\.experts\.(?:0|1)\.gate_proj\Z"
+
+    # a diagonal is not a rectangle and stays an alternation that cannot
+    # over-match the other corners
+    (out,) = consolidate_module_names(
+        ["layers.0.experts.0.gate_proj", "layers.1.experts.1.gate_proj"]
+    )
+    assert out == (
+        r"re:^(?:layers\.0\.experts\.0\.gate_proj"
+        r"|layers\.1\.experts\.1\.gate_proj)\Z"
+    )
+
+
+@pytest.mark.unit
+def test_update_config_rewrites_regex_expert_targets(mock_2d_moe_checkpoint):
+    from compressed_tensors.config import CompressionFormat
+    from compressed_tensors.quantization import QuantizationConfig, QuantizationScheme
+    from compressed_tensors.quantization.quant_scheme import NVFP4
+
+    conv = MoEExpertPacker.from_pretrained(str(mock_2d_moe_checkpoint))
+
+    config = QuantizationConfig(
+        config_groups={
+            "group_0": QuantizationScheme(
+                **NVFP4,
+                targets=[
+                    # the style used by the published NVFP4/MXFP4 checkpoints:
+                    # one regex per projection enumerating every expert
+                    r"re:^model\.layers\.(?:0|1)\.mlp\.experts\.(?:0|1|2|3)\.up_proj\Z",
+                    r"re:^model\.layers\.(?:0|1)\.mlp\."
+                    r"experts\.(?:0|1|2|3)\.gate_proj\Z",
+                    r"re:^model\.layers\.(?:0|1)\.mlp\."
+                    r"experts\.(?:0|1|2|3)\.down_proj\Z",
+                    r"re:.*self_attn.*",
+                ],
+                format=CompressionFormat.nvfp4_pack_quantized.value,
+            )
+        }
+    )
+
+    out = conv.update_config(config)
+
+    assert out.config_groups["group_0"].targets == [
+        # gate and up fuse, so both per-expert regexes collapse to one entry
+        r"re:^model\.layers\.(?:0|1)\.mlp\.experts\.gate_up_proj\Z",
+        r"re:^model\.layers\.(?:0|1)\.mlp\.experts\.down_proj\Z",
+        # non-expert regex is untouched
+        r"re:.*self_attn.*",
+    ]
+
+
+@pytest.mark.unit
+def test_update_config_regex_target_keeps_non_expert_coverage(
+    mock_2d_moe_checkpoint,
+):
+    from compressed_tensors.config import CompressionFormat
+    from compressed_tensors.quantization import QuantizationConfig, QuantizationScheme
+    from compressed_tensors.quantization.quant_scheme import NVFP4
+
+    conv = MoEExpertPacker.from_pretrained(str(mock_2d_moe_checkpoint))
+
+    # one regex covering both an expert module and a non-expert module
+    # (model.layers.0.mlp.gate exists in the mock checkpoint)
+    mixed = (
+        r"re:^(?:model\.layers\.0\.mlp\.experts\.0\.gate_proj"
+        r"|model\.layers\.0\.mlp\.gate)\Z"
+    )
+    config = QuantizationConfig(
+        config_groups={
+            "group_0": QuantizationScheme(
+                **NVFP4,
+                targets=["re:.*mlp\\.experts\\.\\d+\\.gate_proj", mixed],
+                format=CompressionFormat.nvfp4_pack_quantized.value,
+            )
+        }
+    )
+
+    out = conv.update_config(config)
+
+    assert out.config_groups["group_0"].targets == [
+        # regex with broad expert coverage maps to the packed module
+        r"re:^model\.layers\.(?:0|1)\.mlp\.experts\.gate_up_proj\Z",
+        # expert match split out to its packed name (single name, literal)
+        "model.layers.0.mlp.experts.gate_up_proj",
+        # non-expert remainder preserved exactly (single name, literal)
+        "model.layers.0.mlp.gate",
+    ]
+
+
+@pytest.mark.unit
+def test_update_config_regex_target_matching_nothing_unchanged(
+    mock_2d_moe_checkpoint,
+):
+    from compressed_tensors.config import CompressionFormat
+    from compressed_tensors.quantization import QuantizationConfig, QuantizationScheme
+    from compressed_tensors.quantization.quant_scheme import NVFP4
+
+    conv = MoEExpertPacker.from_pretrained(str(mock_2d_moe_checkpoint))
+
+    config = QuantizationConfig(
+        config_groups={
+            "group_0": QuantizationScheme(
+                **NVFP4,
+                targets=[r"re:^model\.layers\.\d+\.self_attn\.q_proj\Z"],
+                format=CompressionFormat.nvfp4_pack_quantized.value,
+            )
+        }
+    )
+
+    out = conv.update_config(config)
+
+    assert out.config_groups["group_0"].targets == [
+        r"re:^model\.layers\.\d+\.self_attn\.q_proj\Z"
+    ]
+
+
+@pytest.mark.unit
+def test_update_config_regex_targets_not_fused(mock_2d_moe_checkpoint):
+    from compressed_tensors.config import CompressionFormat
+    from compressed_tensors.quantization import QuantizationConfig, QuantizationScheme
+    from compressed_tensors.quantization.quant_scheme import NVFP4
+
+    conv = MoEExpertPacker.from_pretrained(
+        str(mock_2d_moe_checkpoint), fuse_gate_up=False
+    )
+
+    config = QuantizationConfig(
+        config_groups={
+            "group_0": QuantizationScheme(
+                **NVFP4,
+                targets=[
+                    r"re:^model\.layers\.(?:0|1)\.mlp\.experts\.(?:0|1|2|3)\.up_proj\Z",
+                    r"re:^model\.layers\.(?:0|1)\.mlp\."
+                    r"experts\.(?:0|1|2|3)\.gate_proj\Z",
+                ],
+                format=CompressionFormat.nvfp4_pack_quantized.value,
+            )
+        }
+    )
+
+    out = conv.update_config(config)
+
+    assert out.config_groups["group_0"].targets == [
+        r"re:^model\.layers\.(?:0|1)\.mlp\.experts\.up_proj\Z",
+        r"re:^model\.layers\.(?:0|1)\.mlp\.experts\.gate_proj\Z",
+    ]

@@ -44,8 +44,10 @@ class MoEExpertPacker(Converter):
     Every per-expert tensor is stacked, including the accompanying quantization
     params (``weight_scale``, ``weight_global_scale``, ...), so a ``[1]`` scale
     becomes ``[E, 1]``. The quantization format is unchanged. The config
-    ``ignore`` list is rewritten: entries naming per-expert modules are collapsed
-    to the packed expert module (see :meth:`update_config`).
+    is rewritten: ``ignore`` entries naming per-expert modules are collapsed to
+    the packed expert module, and ``targets`` naming per-expert modules (exact
+    or ``re:`` regex) are rewritten to consolidated regex or exact targets
+    naming the packed modules (see :meth:`update_config`).
 
     With ``fuse_gate_up`` (the default), each expert's ``gate_proj`` and
     ``up_proj`` are fused into a single ``gate_up_proj`` output, concatenated
@@ -55,6 +57,11 @@ class MoEExpertPacker(Converter):
     :param groups: stacked (index-stripped) name -> per-expert source names,
         ordered by expert index. Built by :meth:`from_pretrained`.
     :param fuse_gate_up: whether to fuse ``gate_proj`` and ``up_proj``
+    :param all_modules: every module name in the checkpoint (tensor names
+        without their parameter suffix). Used to rewrite ``re:`` targets that
+        match non-expert modules alongside expert modules; when omitted, the
+        original regex is kept alongside the new packed target (see
+        :func:`repack_target`). Built by :meth:`from_pretrained`.
     """
 
     def __init__(
@@ -62,14 +69,23 @@ class MoEExpertPacker(Converter):
         expert_pattern: str,
         groups: dict[str, list[str]],
         fuse_gate_up: bool = True,
+        all_modules: list[str] | None = None,
     ):
         self.expert_pattern = re.compile(expert_pattern)
         self.groups = groups
         self.fuse_gate_up = fuse_gate_up
+        self.all_modules = all_modules
 
         self.output_tensors = build_output_tensors(groups, fuse_gate_up)
         self._by_anchor = {out.anchor: out for out in self.output_tensors}
         self._members = {name for out in self.output_tensors for name in out.members}
+        # per-expert member module name -> packed module name, e.g.
+        # `...experts.3.gate_proj` -> `...experts.gate_up_proj`
+        self._pack_module = {
+            member.rpartition(".")[0]: out.name.rpartition(".")[0]
+            for out in self.output_tensors
+            for member in out.members
+        }
 
     @classmethod
     def from_pretrained(
@@ -131,7 +147,8 @@ class MoEExpertPacker(Converter):
             f"{len(next(iter(groups.values())))} experts"
             + (" (fusing gate_proj + up_proj)" if fuse_gate_up else "")
         )
-        return cls(expert_pattern, groups, fuse_gate_up)
+        all_modules = sorted({name.rpartition(".")[0] for name in weight_map})
+        return cls(expert_pattern, groups, fuse_gate_up, all_modules)
 
     def process(self, tensors: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
         result: dict[str, torch.Tensor] = {}
@@ -175,19 +192,24 @@ class MoEExpertPacker(Converter):
         # weights are only regrouped, so the scheme is preserved; but ignore
         # entries naming now-removed per-expert modules are collapsed to the
         # packed expert module (e.g. `...experts.0.down_proj` -> `...experts`),
-        # and exact per-expert targets are remapped to their packed names
-        # (e.g. `...experts.0.gate_proj` -> `...experts.gate_up_proj`)
+        # exact per-expert targets are remapped to their packed names
+        # (e.g. `...experts.0.gate_proj` -> `...experts.gate_up_proj`), and
+        # `re:` targets matching per-expert modules are replaced with
+        # consolidated regexes naming the packed modules
         if config is not None:
             if config.ignore:
                 config.ignore = repack_ignore(config.ignore)
             for scheme in config.config_groups.values():
                 targets = getattr(scheme, "targets", None)
                 if isinstance(targets, list):
-                    scheme.targets = list(
-                        dict.fromkeys(
-                            repack_target(t, self.fuse_gate_up) for t in targets
+                    expanded = [
+                        packed
+                        for t in targets
+                        for packed in repack_target(
+                            t, self.fuse_gate_up, self._pack_module, self.all_modules
                         )
-                    )
+                    ]
+                    scheme.targets = list(dict.fromkeys(expanded))
         return config
 
     def get_dependencies(self, weight_name: str) -> set[str]:
