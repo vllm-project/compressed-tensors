@@ -1,9 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import math
+
 import pytest
 import torch
 from compressed_tensors.entrypoints.convert import FP8BlockDequantizer
+from safetensors.torch import save_file
 
 
 @pytest.mark.unit
@@ -57,6 +60,24 @@ def test_fp8_block_to_bfloat16_conversion_with_padding():
     # Verify output shape matches original (not padded)
     assert result.shape == (200, 300), "Output shape should match original, not padded"
     assert result.dtype == torch.bfloat16, "Output dtype should be bfloat16"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("rows,cols", [(200, 256), (256, 300), (200, 300)])
+def test_fp8_block_padded_conversion_can_be_saved(rows, cols, tmp_path):
+    """
+    Dequantized weights whose dimensions were padded to the block size are
+    contiguous, so convert_checkpoint can save them with safetensors
+    """
+    converter = FP8BlockDequantizer(weight_block_size=(128, 128))
+    weight_fp8 = torch.randn(rows, cols).to(torch.float8_e4m3fn)
+    weight_scale_inv = torch.rand(math.ceil(rows / 128), math.ceil(cols / 128))
+
+    result = converter._create_dequantized_weight(weight_fp8, weight_scale_inv)
+
+    _verify_block_conversion(result, weight_fp8, weight_scale_inv, (128, 128))
+    assert result.is_contiguous()
+    save_file({"weight": result}, str(tmp_path / "model.safetensors"))
 
 
 @pytest.mark.unit
