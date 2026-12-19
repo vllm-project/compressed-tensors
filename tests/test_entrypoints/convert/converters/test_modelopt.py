@@ -555,9 +555,9 @@ class TestMixedPrecisionConfig:
         assert config.kv_cache_scheme == QuantizationArgs(
             num_bits=8, dynamic=False, type=QuantizationType.FLOAT
         )
-        # wildcard ignore translated to a regex
+        # wildcard ignore translated to an anchored regex
         assert "model.embed_tokens" in config.ignore
-        assert "re:vision_model\\..*" in config.ignore
+        assert "re:^vision_model\\..*$" in config.ignore
 
         assert len(config.config_groups) == 2
         nvfp4_group = next(
@@ -961,3 +961,111 @@ class TestConfigChaining:
             group.weights.group_size for group in config_out.config_groups.values()
         }
         assert group_sizes == {16, 32}
+
+
+class TestIgnorePatternTranslation:
+    """ModelOpt fnmatch ignore/exclude_modules translation and precedence."""
+
+    @pytest.mark.unit
+    def test_wildcard_ignore_is_end_anchored(self):
+        # Real ModelOpt MoE checkpoints list "*mlp.gate" to exclude only the
+        # router; an unanchored regex would also match gate_proj / gate_up_proj.
+        config = {
+            "quant_algo": "NVFP4",
+            "quant_method": "modelopt",
+            "group_size": 16,
+            "exclude_modules": ["*mlp.gate"],
+        }
+        converter = ModelOptConverter(quantization_config=config)
+
+        tensors = {
+            "model.layers.0.mlp.gate.weight": torch.ones(8, 64, dtype=torch.bfloat16),
+        }
+        tensors.update(_nvfp4_module("model.layers.0.mlp.gate_proj"))
+        tensors.update(_nvfp4_module("model.layers.0.mlp.gate_up_proj"))
+
+        result = converter.validate(dict(tensors))
+
+        # router stays unquantized
+        assert (
+            result["model.layers.0.mlp.gate.weight"]
+            is tensors["model.layers.0.mlp.gate.weight"]
+        )
+        assert converter.get_dependencies("model.layers.0.mlp.gate.weight") == set()
+
+        # gate_proj and gate_up_proj are converted, not falsely ignored
+        for module in (
+            "model.layers.0.mlp.gate_proj",
+            "model.layers.0.mlp.gate_up_proj",
+        ):
+            assert f"{module}.weight_packed" in result
+            assert f"{module}.weight_global_scale" in result
+            assert f"{module}.input_global_scale" in result
+            assert f"{module}.weight" not in result
+
+        from compressed_tensors.utils.match import match_name
+
+        out_config = converter.update_config(None)
+        assert any(
+            match_name("model.layers.0.mlp.gate", pat) for pat in out_config.ignore
+        )
+        assert not any(
+            match_name("model.layers.0.mlp.gate_proj", pat) for pat in out_config.ignore
+        )
+        assert not any(
+            match_name("model.layers.0.mlp.gate_up_proj", pat)
+            for pat in out_config.ignore
+        )
+
+    @pytest.mark.unit
+    def test_fnmatch_character_classes_supported(self):
+        from compressed_tensors.entrypoints.convert.converters.modelopt import (
+            _modelopt_ignore_to_ct,
+        )
+        from compressed_tensors.utils.match import match_name
+
+        patterns = _modelopt_ignore_to_ct(
+            ["model.layers.[01].mlp.gate", "model.layers.[!0].attn.o_proj"]
+        )
+        assert match_name("model.layers.0.mlp.gate", patterns[0])
+        assert match_name("model.layers.1.mlp.gate", patterns[0])
+        assert not match_name("model.layers.2.mlp.gate", patterns[0])
+        assert not match_name("model.layers.0.mlp.gate_proj", patterns[0])
+
+        assert match_name("model.layers.1.attn.o_proj", patterns[1])
+        assert not match_name("model.layers.0.attn.o_proj", patterns[1])
+
+    @pytest.mark.unit
+    def test_existing_regex_ignore_preserved(self):
+        from compressed_tensors.entrypoints.convert.converters.modelopt import (
+            _modelopt_ignore_to_ct,
+        )
+        from compressed_tensors.utils.match import match_name
+
+        patterns = _modelopt_ignore_to_ct([r"re:.*lm_head.*"])
+        assert patterns == [r"re:.*lm_head.*"]
+        assert match_name("model.lm_head", patterns[0])
+
+    @pytest.mark.unit
+    def test_mixed_precision_respects_ignore_under_container(self):
+        config = {
+            "quant_algo": "MIXED_PRECISION",
+            "quant_method": "modelopt_mixed",
+            "ignore": ["*mlp.gate"],
+            "quantized_layers": {
+                "model.layers.0.mlp": {"quant_algo": "FP8"},
+            },
+        }
+        converter = ModelOptConverter(quantization_config=config)
+
+        tensors = {
+            "model.layers.0.mlp.gate.weight": torch.ones(8, 64, dtype=torch.bfloat16),
+        }
+        tensors.update(_fp8_module("model.layers.0.mlp.up_proj"))
+
+        assert converter._assignment_for("model.layers.0.mlp.gate") is None
+        assert converter.get_dependencies("model.layers.0.mlp.gate.weight") == set()
+
+        result = converter.validate(dict(tensors))
+        assert result["model.layers.0.mlp.gate.weight"].dtype == torch.bfloat16
+        assert result["model.layers.0.mlp.up_proj.weight"].dtype == torch.float8_e4m3fn

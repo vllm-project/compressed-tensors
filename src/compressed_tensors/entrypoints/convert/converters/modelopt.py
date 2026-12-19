@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import fnmatch
 import json
 import math
 import os
@@ -338,9 +339,15 @@ def _modelopt_ignore_to_ct(ignore: Iterable[str]) -> list[str]:
     """
     converted = []
     for entry in ignore:
-        if any(char in entry for char in "*?["):
-            pattern = re.escape(entry).replace(r"\*", ".*").replace(r"\?", ".")
-            converted.append("re:" + pattern)
+        if entry.startswith("re:"):
+            converted.append(entry)
+        elif any(char in entry for char in "*?["):
+            pattern = fnmatch.translate(entry)
+            # fnmatch.translate wraps the body in (?s:...)\Z (or \z on 3.14+);
+            # unwrap to portable ^...$ anchors so configs work across Pythons.
+            if pattern.startswith("(?s:") and pattern.endswith((r")\Z", r")\z")):
+                pattern = pattern[4:-3]
+            converted.append(f"re:^{pattern}$")
         else:
             converted.append(entry)
     return converted
@@ -665,6 +672,9 @@ class ModelOptConverter(Converter):
         longest entry which is an anchored prefix of its name; otherwise
         targets/ignore are matched like ModelOptNvfp4Converter.
         """
+        if self._is_ignored(module_name):
+            return None
+
         if self._module_algos:
             assignment = self._module_algos.get(module_name)
             if assignment is None:
@@ -682,8 +692,6 @@ class ModelOptConverter(Converter):
                     assignment = self._module_algos[container]
             return assignment
 
-        if self._is_ignored(module_name):
-            return None
         if module_name.endswith("norm"):
             # parity with match_quantizable_tensors: norms are never quantized
             return None
