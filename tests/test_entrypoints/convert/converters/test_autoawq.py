@@ -1,11 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import json
+
 import pytest
 import torch
+from compressed_tensors.compressors.pack_quantized import PackedQuantizationCompressor
 from compressed_tensors.config import CompressionFormat
-from compressed_tensors.entrypoints.convert import AutoAWQConverter
-from compressed_tensors.quantization import QuantizationStatus
+from compressed_tensors.entrypoints.convert import AutoAWQConverter, convert_checkpoint
+from compressed_tensors.quantization import (
+    QuantizationConfig,
+    QuantizationStatus,
+    QuantizationStrategy,
+)
+from safetensors.torch import load_file, save_file
 from transformers import AutoConfig
 
 
@@ -121,8 +129,82 @@ def test_autoawq_converter_config_from_autoawq_config():
     assert config.ignore == ["lm_head", "re:.*vision_tower.*"]
     assert scheme.format == CompressionFormat.pack_quantized.value
     assert scheme.weights.num_bits == 4
+    assert scheme.weights.strategy == QuantizationStrategy.GROUP
     assert scheme.weights.group_size == 64
     assert scheme.weights.symmetric is False
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("group_size", "strategy"),
+    [
+        pytest.param(-1, QuantizationStrategy.CHANNEL, id="channelwise"),
+        pytest.param(32, QuantizationStrategy.GROUP, id="grouped"),
+    ],
+)
+def test_autoawq_converter_packed_checkpoint(tmp_path, group_size, strategy):
+    in_features = 64
+    out_features = 64
+    group_width = in_features if group_size == -1 else group_size
+    groups = in_features // group_width
+    source = tmp_path / "source"
+    source.mkdir()
+    destination = tmp_path / "destination"
+    (source / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "llama",
+                "quantization_config": {
+                    "quant_method": "awq",
+                    "group_size": group_size,
+                    "zero_point": True,
+                    "version": "gemm",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    prefix = "model.layers.0.mlp.up_proj."
+    generator = torch.Generator().manual_seed(0)
+    weight = torch.randint(
+        16, (in_features, out_features), dtype=torch.int8, generator=generator
+    )
+    zero_point = torch.randint(
+        16, (groups, out_features), dtype=torch.int8, generator=generator
+    )
+    scale = torch.arange(1, groups * out_features + 1, dtype=torch.float16)
+    scale = scale.reshape(groups, out_features) / scale.numel()
+
+    def pack_gemm(values):
+        # GEMM packs eight output channels in this order within each int32 word.
+        ordered = values.reshape(-1, 8)[:, [0, 2, 4, 6, 1, 3, 5, 7]]
+        return _pack_int4(ordered.reshape_as(values))
+
+    save_file(
+        {
+            prefix + "qweight": pack_gemm(weight),
+            prefix + "qzeros": pack_gemm(zero_point),
+            prefix + "scales": scale,
+        },
+        source / "model.safetensors",
+    )
+
+    converter = AutoAWQConverter.from_pretrained(str(source))
+    convert_checkpoint(source, destination, converter, max_workers=1, device="cpu")
+
+    config = json.loads((destination / "config.json").read_text(encoding="utf-8"))
+    quant_config = QuantizationConfig.model_validate(config["quantization_config"])
+    scheme = quant_config.config_groups["config_group_0"]
+    assert scheme.weights.strategy == strategy
+    assert scheme.weights.group_size == group_size
+    tensors = load_file(destination / "model.safetensors")
+    module_tensors = {
+        name.removeprefix(prefix): value for name, value in tensors.items()
+    }
+    dequantized = PackedQuantizationCompressor.decompress(module_tensors, scheme)
+    group_index = torch.arange(in_features) // group_width
+    expected = (weight - zero_point[group_index]) * scale[group_index]
+    torch.testing.assert_close(dequantized["weight"], expected.T, rtol=0, atol=0)
 
 
 @pytest.mark.unit

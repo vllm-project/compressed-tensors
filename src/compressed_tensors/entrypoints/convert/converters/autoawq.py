@@ -171,12 +171,17 @@ class AutoAWQConverter(Converter):
         return output
 
     def _build_quant_config(self) -> QuantizationConfig:
+        strategy = (
+            QuantizationStrategy.CHANNEL
+            if self.group_size == -1
+            else QuantizationStrategy.GROUP
+        )
         weights = QuantizationArgs(
             num_bits=self.bits,
             type=QuantizationType.INT,
             symmetric=not self.zero_point,
             group_size=self.group_size,
-            strategy=QuantizationStrategy.GROUP,
+            strategy=strategy,
         )
         return QuantizationConfig(
             config_groups={
