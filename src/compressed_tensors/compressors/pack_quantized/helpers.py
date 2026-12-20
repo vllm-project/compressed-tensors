@@ -18,6 +18,11 @@ import torch
 __all__ = ["pack_to_int32", "unpack_from_int32"]
 
 
+def _word_end_indices(num_bits: int, device: torch.device) -> torch.Tensor:
+    """Index the element containing the last bit before each word boundary."""
+    return (torch.arange(1, num_bits, device=device) * 32 - 1) // num_bits
+
+
 def pack_to_int32(
     value: torch.Tensor,
     num_bits: int,
@@ -83,15 +88,11 @@ def pack_to_int32(
         value_g << bit_offset.unsqueeze(0),
     )
 
-    ov = bit_offset + num_bits - 32
-    ov_mask = ov > 0
-    if ov_mask.any():
-        ov_vals = value_g[:, ov_mask] >> (num_bits - ov[ov_mask]).unsqueeze(0)
-        output_g.scatter_add_(
-            1,
-            (word_idx[ov_mask] + 1).unsqueeze(0).expand(rows_g, -1),
-            ov_vals,
-        )
+    if 32 % num_bits:
+        # Each following word receives high bits from at most one element.
+        # At an aligned boundary (bit 96 for INT6), the shift drops all bits.
+        idx = _word_end_indices(num_bits, device)
+        output_g[:, 1:] |= value_g[:, idx] >> (32 - bit_offset[idx])
 
     # Truncate to minimum number of int32 words needed
     output = output_g.view(rows, num_groups * num_bits)[:, :packed_cols]
@@ -177,12 +178,11 @@ def unpack_from_int32(
         (1 << lo_bits) - 1
     ).unsqueeze(0)
 
-    ov_mask = lo_bits < num_bits
-    hi_bits = num_bits - lo_bits[ov_mask]
-    right = (
-        value_g[:, word_idx[ov_mask] + 1] & ((1 << hi_bits) - 1).unsqueeze(0)
-    ) << lo_bits[ov_mask].unsqueeze(0)
-    output_g[:, ov_mask] |= right
+    if 32 % num_bits:
+        idx = _word_end_indices(num_bits, value.device)
+        shift = lo_bits[idx]
+        hi_bits = num_bits - shift
+        output_g[:, idx] |= (value_g[:, 1:] & ((1 << hi_bits) - 1)) << shift
 
     # unpad to original cols and reshape
     output = output_g.view(rows, num_groups * 32)[:, :cols]
