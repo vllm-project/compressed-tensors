@@ -99,7 +99,8 @@ class FP8Converter(Converter):
 
         ignore = ["lm_head"]
         for module in fp8_config.get("modules_to_not_convert") or []:
-            ignore.append(f"re:.*{re.escape(module)}.*")
+            # end at a module boundary: "mlp.gate" must not match "mlp.gate_proj"
+            ignore.append(rf"re:.*{re.escape(module)}(\.|$)")
 
         # inspect the checkpoint to split modules by storage precision. "fp8"
         # checkpoints commonly mix fp8 linear weights with fp4-packed experts, so
