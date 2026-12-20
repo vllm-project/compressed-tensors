@@ -134,6 +134,16 @@ def test_repack_8bit(value):
     assert torch.equal(value, unpacked)
 
 
+@pytest.mark.parametrize("num_bits", range(1, 9))
+def test_pack_unpack_meta(num_bits):
+    """The bit layout depends only on the width, so no tensor data is needed."""
+    value = torch.empty((8, 33), device="meta", dtype=torch.int8)
+    packed = pack_to_int32(value, num_bits)
+    assert packed.shape == (8, math.ceil(33 * num_bits / 32))
+    unpacked = unpack_from_int32(packed, num_bits, value.shape)
+    assert unpacked.shape == value.shape
+
+
 @pytest.mark.parametrize("num_bits", [1, 2, 3, 4, 5, 6, 7, 8])
 @pytest.mark.parametrize("shape", [(256, 1024), (512, 100), (128, 33)])
 def test_pack_unpack_roundtrip(num_bits, shape, tmp_path):
