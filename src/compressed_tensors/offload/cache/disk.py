@@ -239,6 +239,53 @@ class DiskCache(OffloadCache):
         }
 
     @classmethod
+    def reserve(
+        cls,
+        tensor: torch.Tensor,
+        offload_dir: str | os.PathLike | None,
+        weight_name: str = "weight",
+    ) -> tuple[torch.Tensor, str]:
+        """
+        Reserve a disk-backed slot for `tensor` without writing it.
+
+        Creates a meta placeholder for `tensor`, mints a CT-managed file path
+        inside `offload_dir`, and registers the mapping in `cls.index` exactly
+        as if `tensor` had been offloaded now. The file itself is NOT written:
+        the caller is responsible for eventually writing `weight_name` into
+        the returned path as a safetensors file, or discarding the
+        reservation. Reads through the cache before the file exists fail
+        with FileNotFoundError, mirroring an interrupted write.
+
+        Meant for write-later workflows, such as an asynchronous offload
+        writer running off the calling thread: the placeholder can be
+        installed in modules right away, while a background worker finalizes
+        the file. Only the source rank reserves a slot; distributed peers
+        rebuild the metadata through the usual cache exchange when the
+        module is installed.
+
+        :param tensor: tensor to reserve a slot for
+        :param offload_dir: directory the eventual file lives in
+        :param weight_name: key the tensor is written under
+        :return: the meta placeholder and the reserved file path
+        """
+        if offload_dir is None:
+            raise ValueError(
+                "Must provide an `offload_dir` to reserve a disk offload slot "
+                "(add `offload_folder` argument to `from_pretrained`)"
+            )
+        directory = Path(offload_dir).resolve()
+        directory.mkdir(parents=True, exist_ok=True)
+        offloaded = send_tensors(tensor, device="meta")
+        file_path = cls._get_ct_file_path(directory, offloaded)
+        cls.index[offloaded] = {
+            "safetensors_file": file_path,
+            "weight_name": weight_name,
+            "dtype": str(tensor.dtype).removeprefix("torch."),
+        }
+        assert cls._is_ct_file_path(file_path), f"Attempted to write to {file_path}"
+        return offloaded, file_path
+
+    @classmethod
     def _is_ct_file_path(cls, file_path: str) -> bool:
         """Only write and delete files that DiskCache has created"""
         return os.path.basename(file_path).startswith(cls._ct_file_prefix)

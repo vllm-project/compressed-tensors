@@ -77,6 +77,40 @@ def test_explicit_offload_reuses_recorded_path(tmp_path, monkeypatch):
 
 
 @pytest.mark.unit
+def test_reserve_mints_pending_file(tmp_path, monkeypatch):
+    monkeypatch.setattr(DiskCache, "index", {})
+    cache = DiskCache("cpu", offload_dir=str(tmp_path))
+    tensor = torch.arange(8, dtype=torch.float32)
+
+    offloaded, path = DiskCache.reserve(tensor, tmp_path)
+
+    assert offloaded.is_meta
+    assert offloaded.shape == tensor.shape
+    assert Path(path).parent == Path(tmp_path).resolve()
+    assert not Path(path).exists()
+    assert DiskCache._is_ct_file_path(path)
+    info = DiskCache.index[offloaded]
+    assert info["safetensors_file"] == path
+    assert info["weight_name"] == "weight"
+    assert info["dtype"] == "float32"
+
+    # Installing the reserved placeholder skips the CT write path.
+    assert cache.offload(offloaded) is offloaded
+    assert not Path(path).exists()
+
+    # Once the caller writes the file, reads through the cache work.
+    save_file({"weight": tensor}, path, metadata={"format": "pt"})
+    assert torch.equal(cache.stage(offloaded), tensor)
+
+
+@pytest.mark.unit
+def test_reserve_requires_offload_dir(tmp_path, monkeypatch):
+    monkeypatch.setattr(DiskCache, "index", {})
+    with pytest.raises(ValueError, match="offload_dir"):
+        DiskCache.reserve(torch.zeros(1), None)
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize("folder_path", ["absolute", "relative", "symlink"])
 def test_print_offload_folder_uses_recorded_paths(
     tmp_path, monkeypatch, capsys, folder_path
