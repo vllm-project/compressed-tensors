@@ -28,8 +28,13 @@ __all__ = [
 ]
 
 
-kE2M1ToFloat = torch.tensor(
-    [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0], dtype=torch.float32
+_E2M1_MAGNITUDES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
+_E2M1_VALUES = _E2M1_MAGNITUDES + tuple(-v for v in _E2M1_MAGNITUDES)
+# Byte (hi << 4) | lo decodes to two consecutive values, low nibble first.
+_FP4_PAIRS = torch.tensor(
+    [(lo, hi) for hi in _E2M1_VALUES for lo in _E2M1_VALUES],
+    dtype=torch.float32,
+    device="cpu",
 )
 
 
@@ -431,24 +436,12 @@ def unpack_fp4_from_uint8(
     """
     assert a.dtype == torch.uint8
 
-    # Vectorized nibble processing
-    a_flat = a.flatten()
-    high = (a_flat & 0xF0) >> 4  # Upper nibbles
-    low = a_flat & 0x0F  # Lower nibbles
-
-    # Combine nibbles for batch processing
-    combined = torch.stack((low, high), dim=1).flatten()
-
-    # Vectorized sign and magnitude extraction
-    signs = (combined & 0x08).to(torch.bool)  # Sign bits
-    abs_vals = (combined & 0x07).to(torch.long)  # Magnitude indices
-
-    # Device-aware lookup and sign application
-    kE2M1 = kE2M1ToFloat.to(device=a.device)
-    values = kE2M1[abs_vals] * torch.where(signs, -1.0, 1.0)
-
-    # Reshape to final form
-    return values.reshape(m, n).to(dtype=dtype)
+    if dtype is None:
+        # Preserve promotion of the FP32 magnitudes and floating-point signs.
+        dtype = torch.promote_types(torch.float32, torch.get_default_dtype())
+    # Cast the small table instead of a full matrix of unpacked FP32 values.
+    pairs = _FP4_PAIRS.to(device=a.device, dtype=dtype)
+    return pairs.index_select(0, a.flatten().int()).reshape(m, n)
 
 
 @ImplBackend.register("compress_nvfp4", lambda _, sd, s: sd["weight"].is_meta, 0)

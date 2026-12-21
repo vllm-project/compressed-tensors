@@ -3,6 +3,7 @@
 
 import pytest
 import torch
+from compressed_tensors.compressors.mxfp4.base import MXFP4PackedCompressor
 from compressed_tensors.compressors.nvfp4.base import NVFP4PackedCompressor
 from compressed_tensors.compressors.nvfp4.helpers import (
     pack_fp4_to_uint8,
@@ -13,9 +14,13 @@ from compressed_tensors.quantization import (
     QuantizationArgs,
     QuantizationScheme,
     QuantizationType,
+    preset_name_to_scheme,
 )
 from compressed_tensors.quantization.lifecycle.forward import quantize
 from compressed_tensors.utils.impl_backend import ImplBackend
+
+
+_FP4_VALUES = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0])
 
 
 def test_pack_unpack():
@@ -40,6 +45,66 @@ def test_pack_unpack():
     sign_bitx = torch.signbit(x)
     sign_bitout = torch.signbit(unpacked)
     assert torch.equal(sign_bitout, sign_bitx)
+
+
+@pytest.fixture(params=["cpu", "cuda"])
+def fp4_device(request):
+    if request.param == "cuda":
+        accelerator = torch.accelerator.current_accelerator(check_available=True)
+        if accelerator is None or accelerator.type != "cuda":
+            pytest.skip("CUDA not available")
+    return request.param
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32, None])
+def test_unpack_fp4_all_bytes(fp4_device, dtype):
+    # Transposing exercises non-contiguous inputs. Each row fixes the low nibble.
+    packed = torch.arange(256, dtype=torch.uint8).to(fp4_device).reshape(16, 16).T
+    values = torch.cat((_FP4_VALUES, -_FP4_VALUES)).to(dtype=dtype)
+    expected = torch.cartesian_prod(values, values).reshape(16, 32)
+    result = unpack_fp4_from_uint8(packed, 16, 32, dtype=dtype)
+    assert result.device == packed.device
+    assert result.dtype == expected.dtype
+    # Compare bytes so swapping positive and negative zero fails the test.
+    assert torch.equal(result.cpu().view(torch.uint8), expected.view(torch.uint8))
+
+
+@pytest.mark.parametrize(
+    "preset,compressor",
+    [("MXFP4A16", MXFP4PackedCompressor), ("NVFP4A16", NVFP4PackedCompressor)],
+)
+def test_decompress_fp4_pairs(fp4_device, preset, compressor):
+    scheme = preset_name_to_scheme(preset, ["Linear"])
+    group = scheme.weights.group_size
+    packed = torch.arange(256, dtype=torch.uint8).reshape(8, 32)
+    # Alternating scales exercise both sides of each group boundary.
+    scale = torch.tensor([0.25, 0.5]).repeat(8, 32 // group)
+    state = {"weight_packed": packed.to(fp4_device)}
+    if preset == "MXFP4A16":
+        state["weight_scale"] = (scale.log2() + 127).byte().to(fp4_device)
+    else:
+        state["weight_scale"] = scale.to(torch.float8_e4m3fn).to(fp4_device)
+        state["weight_global_scale"] = torch.tensor([2.0], device=fp4_device)
+        scale = scale / 2
+
+    values = torch.cat((_FP4_VALUES, -_FP4_VALUES))
+    codes = torch.stack((packed & 15, packed >> 4), dim=-1).long().reshape(8, 64)
+    expected = (values[codes] * scale.repeat_interleave(group, dim=1)).bfloat16()
+    result = compressor.decompress(state, scheme)["weight"]
+    assert result.device == state["weight_packed"].device
+    assert result.dtype == expected.dtype
+    assert torch.equal(result.cpu().view(torch.uint8), expected.view(torch.uint8))
+
+
+def test_unpack_fp4_none_preserves_type_promotion():
+    original = torch.get_default_dtype()
+    try:
+        torch.set_default_dtype(torch.float64)
+        packed = torch.tensor([[0x80]], dtype=torch.uint8)
+        result = unpack_fp4_from_uint8(packed, 1, 2, dtype=None)
+        assert result.dtype == torch.float64
+    finally:
+        torch.set_default_dtype(original)
 
 
 def test_pack_unpack_odd_dims():
@@ -78,9 +143,6 @@ def test_compress_scale_without_scale_dtype():
 
     # Verify the output dtype is float8_e4m3fn
     assert compressed_scale.dtype == torch.float8_e4m3fn
-
-
-_FP4_VALUES = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0])
 
 
 @pytest.mark.skipif(
