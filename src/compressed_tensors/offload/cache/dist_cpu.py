@@ -4,6 +4,7 @@
 from typing import Optional
 
 import torch
+from compressed_tensors.distributed import is_distributed, is_source_process
 from compressed_tensors.offload.cache.cpu import CPUCache
 from compressed_tensors.offload.cache.dist_batch import BatchedOffloadMixin
 from compressed_tensors.offload.cache.utils import catch_cpu_mem_error
@@ -79,3 +80,20 @@ class DistributedCPUCache(BatchedOffloadMixin, CPUCache):
             )
 
         return tensor
+
+    def stage(
+        self,
+        offloaded: torch.Tensor | None,
+        pin_memory: bool = False,
+    ) -> torch.Tensor | None:
+        """
+        Stage a shared cpu tensor for a later onload.
+
+        Non-source ranks reference the shared-memory storage created by the
+        source rank, so staging must not copy it into a private per-rank
+        buffer (e.g. a pinned one). Return the shared tensor as-is; the source
+        rank keeps the usual staging behavior.
+        """
+        if not is_distributed() or is_source_process():
+            return super().stage(offloaded, pin_memory=pin_memory)
+        return offloaded
