@@ -361,7 +361,9 @@ def test_stage_only_materializes_on_source_rank(onload_device, tmp_path, monkeyp
         disk_reads.append((args, kwargs))
         return original_loader(*args, **kwargs)
 
-    monkeypatch.setattr(dist_disk_module, "load_disk_tensor_from_offload", _counting_loader)
+    monkeypatch.setattr(
+        dist_disk_module, "load_disk_tensor_from_offload", _counting_loader
+    )
 
     loaded = cache.onload(staged)
     assert torch.equal(loaded.cpu(), tensor)
