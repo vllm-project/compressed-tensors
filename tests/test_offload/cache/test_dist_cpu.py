@@ -243,3 +243,31 @@ def test_recv_offload_logs_memory_hint():
     assert any(
         "CPU offloading ran out of host RAM or mmap descriptors." in w for w in warnings
     )
+
+
+@pytest.mark.unit
+@requires_gpu(2)
+@torchrun(world_size=2, init_dist=True)
+def test_stage_skips_private_copy_on_non_source_ranks(onload_device):
+    cache = DistributedCPUCache(onload_device)
+    tensor = torch.zeros((5, 2))
+    cache["tensor"] = tensor
+
+    offloaded = cache.offloaded_values["tensor"]
+
+    # without pinning, staging is a no-op on every rank
+    staged = cache.stage(offloaded, pin_memory=False)
+    assert staged is offloaded
+
+    # with pinning, only the source rank copies into pinned memory; other
+    # ranks keep referencing the shared-memory tensor
+    staged = cache.stage(offloaded, pin_memory=True)
+    if dist.get_rank() == 0:
+        assert staged.is_pinned()
+        assert staged.data_ptr() != offloaded.data_ptr()
+        assert torch.equal(staged.cpu(), tensor)
+    else:
+        assert staged is offloaded
+
+    loaded = cache.onload(staged)
+    assert torch.equal(loaded.cpu(), tensor)

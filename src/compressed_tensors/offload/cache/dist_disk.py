@@ -5,9 +5,10 @@ import os
 from typing import Optional
 
 import torch
-from compressed_tensors.distributed import is_source_process
-from compressed_tensors.offload.cache.disk import DiskCache
+from compressed_tensors.distributed import is_distributed, is_source_process
+from compressed_tensors.offload.cache.disk import DiskCache, _get_safe_open_device
 from compressed_tensors.offload.cache.dist_batch import BatchedOffloadMixin
+from compressed_tensors.offload.cache.utils import load_disk_tensor_from_offload
 from compressed_tensors.offload.utils import send_tensors, to_tensor
 
 
@@ -80,6 +81,44 @@ class DistributedDiskCache(BatchedOffloadMixin, DiskCache):
             "dtype": dtype,
         }
         return offloaded
+
+    def stage(
+        self,
+        offloaded: torch.Tensor | None,
+        pin_memory: bool = False,
+    ) -> torch.Tensor | None:
+        """
+        Stage the disk-backed tensor for a later onload.
+
+        Only the source rank reads the file into (optionally pinned) CPU
+        memory. Other ranks skip their per-rank copy entirely and read from
+        disk directly during `onload` instead. Note that staging on the
+        source rank only is safe because staging performs no communication.
+        """
+        if not is_distributed() or is_source_process():
+            return super().stage(offloaded, pin_memory=pin_memory)
+        return offloaded
+
+    def onload(self, offloaded: torch.Tensor | None) -> torch.Tensor | None:
+        """
+        Onload the tensor. The source rank loads from disk (or from its
+        staged copy); other ranks hold no staged copy and simply read from
+        disk, exactly as distributed disk onload behaves without staging.
+        """
+        if offloaded is None:
+            return None
+
+        if offloaded.is_meta:
+            # This rank may hold the `is_staged` flag without a staged copy
+            # (only the source rank stages in distributed mode), so read
+            # from disk rather than moving a meta tensor.
+            weight_info = self.index[offloaded]
+            return load_disk_tensor_from_offload(
+                weight_info,
+                device=_get_safe_open_device(self.onload_device),
+                template=offloaded,
+            )
+        return DiskCache.onload(self, offloaded)
 
     def __delitem__(self, key: str):
         """

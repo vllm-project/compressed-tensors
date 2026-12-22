@@ -309,3 +309,115 @@ def test_disk_load_context_with_distributed_disk_cache(tmp_path_factory):
     # and identically outside the context
     for name, tensor in expected.items():
         assert_tensor_equal(cache[name], tensor)
+
+
+def _write_shared_tmp(tmp_path):
+    if dist.get_rank() == 0:
+        offload_dir = tmp_path / "offload_dir"
+        os.mkdir(offload_dir)
+        broadcast_obj = [str(offload_dir)]
+    else:
+        broadcast_obj = [None]
+
+    dist.broadcast_object_list(broadcast_obj, src=0)
+    dist.barrier()
+    return broadcast_obj[0]
+
+
+@pytest.mark.unit
+@requires_gpu(2)
+@torchrun(world_size=2, init_dist=True)
+def test_stage_only_materializes_on_source_rank(onload_device, tmp_path, monkeypatch):
+    offload_dir = _write_shared_tmp(tmp_path)
+
+    DistributedDiskCache.index = {}
+    cache = DistributedDiskCache(onload_device, offload_dir=offload_dir)
+    tensor = torch.arange(10, dtype=torch.float32)
+    cache["weight"] = tensor
+
+    offloaded = cache.offloaded_values["weight"]
+    staged = cache.stage(offloaded, pin_memory=True)
+
+    if dist.get_rank() == 0:
+        # source rank reads the file into (pinned) cpu memory
+        assert not staged.is_meta
+        assert staged.is_pinned()
+        assert torch.equal(staged.cpu(), tensor)
+    else:
+        # non-source ranks keep the meta tensor; they read from disk in onload
+        assert staged is offloaded
+        assert staged.is_meta
+
+    # mirror stage_module_offload: swap in the staged tensors and mark staged
+    cache.offloaded_values["weight"] = staged
+    cache.is_staged = True
+
+    import compressed_tensors.offload.cache.dist_disk as dist_disk_module
+
+    disk_reads = []
+    original_loader = dist_disk_module.load_disk_tensor_from_offload
+
+    def _counting_loader(*args, **kwargs):
+        disk_reads.append((args, kwargs))
+        return original_loader(*args, **kwargs)
+
+    monkeypatch.setattr(
+        dist_disk_module, "load_disk_tensor_from_offload", _counting_loader
+    )
+
+    loaded = cache.onload(staged)
+    assert torch.equal(loaded.cpu(), tensor)
+    if dist.get_rank() == 0:
+        # source rank H2D-copies its staged tensor; it never reads the file
+        assert disk_reads == []
+    else:
+        # other ranks read straight from disk; they hold no staged copy
+        assert len(disk_reads) == 1
+
+
+@pytest.mark.unit
+@requires_gpu(2)
+@torchrun(world_size=2, init_dist=True)
+def test_stage_and_onload_preserve_subclass(onload_device, tmp_path):
+    offload_dir = _write_shared_tmp(tmp_path)
+
+    DistributedDiskCache.index = {}
+    cache = DistributedDiskCache(onload_device, offload_dir=offload_dir)
+
+    tensors = {
+        "plain": torch.full((4,), 1.0),
+        "param": torch.nn.Parameter(torch.full((4,), 2.0), requires_grad=False),
+        "buffer": torch.nn.Buffer(torch.full((4,), 3.0)),
+    }
+    for name, tensor in tensors.items():
+        cache[name] = tensor
+
+    for name, tensor in tensors.items():
+        staged = cache.stage(cache.offloaded_values[name])
+        cache.offloaded_values[name] = staged
+        cache.is_staged = True
+        loaded = cache.onload(staged)
+        assert type(loaded) is type(tensor), name
+        assert torch.equal(loaded.cpu(), tensor.cpu()), name
+
+
+@pytest.mark.unit
+@requires_gpu(2)
+@torchrun(world_size=2, init_dist=True)
+def test_stage_and_onload_fp8(onload_device, tmp_path):
+    offload_dir = _write_shared_tmp(tmp_path)
+
+    DistributedDiskCache.index = {}
+    cache = DistributedDiskCache(onload_device, offload_dir=offload_dir)
+
+    tensor = (torch.arange(64, dtype=torch.float32).reshape(8, 8) / 64).to(
+        torch.float8_e4m3fn
+    )
+    cache["weight"] = tensor
+
+    staged = cache.stage(cache.offloaded_values["weight"])
+    cache.offloaded_values["weight"] = staged
+    cache.is_staged = True
+    loaded = cache.onload(staged)
+    assert loaded.dtype == torch.float8_e4m3fn
+    assert torch.equal(loaded.cpu().float(), tensor.float())
