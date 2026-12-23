@@ -11,9 +11,9 @@ from compressed_tensors.quantization import (
     QuantizationScheme,
     QuantizationStatus,
 )
+from compressed_tensors.quantization.lifecycle import apply_quantization_config
 from compressed_tensors.quantization.quant_config import (
     _map_to_checkpoint_names,
-    copy_formats_after_compression,
     get_vllm_module_type,
 )
 from compressed_tensors.utils.consolidate import consolidate_module_names
@@ -360,32 +360,59 @@ def test_export_folds_deepseek_v4_small_targets():
     assert expert_scheme.targets == expert_names
 
 
-def test_compression_records_format_on_folded_schemes():
+def test_format_inferred_when_scheme_is_applied():
     model = torch.nn.Module()
     model.layers = torch.nn.ModuleList([torch.nn.Linear(4, 4), torch.nn.Linear(4, 4)])
-    attn = QuantizationScheme(
-        targets=[r"re:.*\.0$"], weights=QuantizationArgs(num_bits=8, type="float")
+    config = QuantizationConfig(
+        config_groups={
+            "group_0": QuantizationScheme(
+                targets=[r"re:.*\.0$"],
+                weights=QuantizationArgs(num_bits=8, type="float"),
+                input_activations=QuantizationArgs(num_bits=8, type="float"),
+            ),
+            "group_1": QuantizationScheme(
+                targets=[r"re:.*\.1$"],
+                weights=QuantizationArgs(num_bits=8, type="int", symmetric=True),
+            ),
+        },
+        quantization_status=QuantizationStatus.FROZEN,
     )
-    mlp = QuantizationScheme(
-        targets=[r"re:.*\.1$"], weights=QuantizationArgs(num_bits=4, type="float")
-    )
-    model.layers[0].quantization_scheme = attn
-    model.layers[0].quantization_status = QuantizationStatus.FROZEN
-    model.layers[1].quantization_scheme = mlp
-    model.layers[1].quantization_status = QuantizationStatus.FROZEN
 
+    apply_quantization_config(model, config)
+
+    # the scheme carries its format from the moment it is applied, and the
+    # config the schemes were applied from is left untouched
+    assert model.layers[0].quantization_scheme.format == "float-quantized"
+    assert model.layers[1].quantization_scheme.format == "pack-quantized"
+    assert config.config_groups["group_0"].format is None
+
+    # folded groups are copies of the scheme, so they must be made after
+    # the format is resolved; the copies then carry it without any
+    # post-compression fixup
     exported = QuantizationConfig.from_pretrained(model)
-    assert {group.format for group in exported.config_groups.values()} == {None}
-
-    attn.format = "float-quantized"
-    mlp.format = "nvfp4-pack-quantized"
-    copy_formats_after_compression(exported, model)
-
     saved = {
         tuple(group.targets): group.format for group in exported.config_groups.values()
     }
     assert saved[("layers.0",)] == "float-quantized"
-    assert saved[("layers.1",)] == "nvfp4-pack-quantized"
+    assert saved[("layers.1",)] == "pack-quantized"
+
+
+def test_export_resolves_missing_scheme_format():
+    model = torch.nn.Module()
+    model.layers = torch.nn.ModuleList([torch.nn.Linear(4, 4), torch.nn.Linear(4, 4)])
+    scheme = QuantizationScheme(
+        targets=[r"re:.*\.0$"], weights=QuantizationArgs(num_bits=8, type="float")
+    )
+    model.layers[0].quantization_scheme = scheme
+    model.layers[0].quantization_status = QuantizationStatus.FROZEN
+
+    exported = QuantizationConfig.from_pretrained(model)
+
+    # a scheme that skipped initialize is still resolved on the saved
+    # copy, and the scheme on the module is left untouched
+    assert scheme.format is None
+    assert exported.config_groups["group_0"].format is not None
+    assert exported.config_groups["group_0"].format == "naive-quantized"
 
 
 def test_get_vllm_module_type():
