@@ -4,6 +4,7 @@
 import pytest
 import torch
 from compressed_tensors.transform.utils.hadamard import (
+    _matmul_hadU,
     deterministic_hadamard_matrix,
     is_pow2,
     random_hadamard_matrix,
@@ -26,6 +27,60 @@ _sizes_to_test = [
     18944,  # qwen_2_5_vl intermediate
 ]
 _atol = 1e-1  # bfloat16 is low precision for large matrices
+
+
+@pytest.mark.parametrize("size", [1, 4, 12, 172, 256, 512, 688, 1024])
+@pytest.mark.parametrize(
+    "dtype", [torch.float16, torch.bfloat16, torch.float32, torch.float64]
+)
+@pytest.mark.parametrize(
+    "device",
+    [
+        torch.device("cpu"),
+        pytest.param(
+            torch.accelerator.current_accelerator(),
+            marks=requires_gpu(1),
+            id="accelerator",
+        ),
+    ],
+)
+def test_random_hadamard_matches_diagonal_transform(size, dtype, device):
+    generator = torch.Generator().manual_seed(42)
+    reference_generator = torch.Generator().manual_seed(42)
+    for _ in range(2):
+        signs = torch.randint(
+            0, 2, (size,), dtype=dtype, generator=reference_generator
+        ).to(device)
+        # The general butterfly/matmul transform is an independent reference for
+        # the constructor, including non-symmetric stored Hadamard matrices.
+        expected = _matmul_hadU(torch.diag(signs * 2 - 1))
+        actual = random_hadamard_matrix(size, dtype, device, generator)
+        assert torch.equal(actual, expected)
+        assert actual.dtype == dtype
+        assert actual.device == expected.device
+        assert actual.is_contiguous()
+        assert torch.equal(generator.get_state(), reference_generator.get_state())
+
+
+@pytest.mark.parametrize("size", [1, 172, 688, 2048])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float64])
+def test_random_hadamard_meta(size, dtype):
+    generator = torch.Generator().manual_seed(42)
+    reference_generator = torch.Generator().manual_seed(42)
+    torch.randint(0, 2, (size,), dtype=dtype, generator=reference_generator)
+    actual = random_hadamard_matrix(size, dtype, torch.device("meta"), generator)
+    assert actual.is_meta
+    assert actual.shape == (size, size)
+    assert actual.dtype == dtype
+    assert torch.equal(generator.get_state(), reference_generator.get_state())
+
+
+@pytest.mark.parametrize("size", [0, 3, 258])
+def test_random_hadamard_unsupported_size(size):
+    with pytest.raises(
+        ValueError, match=f"Cannot construct random hadamard matrix of size {size}"
+    ):
+        random_hadamard_matrix(size)
 
 
 @requires_gpu
