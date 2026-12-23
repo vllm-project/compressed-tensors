@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import json
+import random
 
 import pytest
 import torch
@@ -68,6 +69,96 @@ def test_build_expert_to_router_map():
     assert mapping["model.layers.1.mlp.experts.0.weight"] == (
         "model.layers.1.mlp.gate.weight"
     )
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "expert,routers,expected",
+    [
+        ("layers.1.experts.0", ["layers.10.gate", "layers.1.gate"], "layers.1.gate"),
+        ("a.b.experts", ["a.b.z", "a.b.a"], "a.b.z"),
+        ("a.b.experts", ["a.b.a", "a.b.z"], "a.b.a"),
+        ("a.b.c.experts", ["a.b", "a.b.c.gate"], "a.b.c.gate"),
+        ("a.b", ["a.b.c.gate", "a.b"], "a.b.c.gate"),
+        ("other.experts", ["z.gate", "a.gate"], "z.gate"),
+        ("a.b.experts", ["a.gate", "a.b.gate", "a.b.gate"], "a.b.gate"),
+        ("层..experts", ["层.x.gate", "层..gate"], "层..gate"),
+        ("", ["a", ".gate"], ".gate"),
+        ("a.b.experts", ["a.b.gate"], "a.b.gate"),
+        ("other.experts", ["a.b.gate"], "a.b.gate"),
+    ],
+)
+def test_router_map_longest_prefix_and_ties(expert, routers, expected):
+    original_routers = routers.copy()
+    assert build_expert_to_router_map([expert], routers) == {expert: expected}
+    assert routers == original_routers
+
+
+@pytest.mark.unit
+def test_router_map_empty_inputs():
+    assert build_expert_to_router_map([], []) == {}
+    assert build_expert_to_router_map([], ["a.gate"]) == {}
+    with pytest.raises(ValueError, match="Could not associate expert tensor a.expert"):
+        build_expert_to_router_map(["a.expert"], [])
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("seed", range(5))
+def test_router_map_matches_pairwise_search(seed):
+    rng = random.Random(seed)
+    segments = ["model", "layers", "0", "1", "10", "experts", "gate", "", "层"]
+
+    def name():
+        return ".".join(rng.choices(segments, k=rng.randint(1, 8)))
+
+    routers = [name() for _ in range(30)]
+    experts = [name() for _ in range(100)]
+    # max returns the first router when several share the longest prefix.
+    expected = {
+        expert: max(routers, key=lambda router: common_prefix_len(expert, router))
+        for expert in experts
+    }
+    assert build_expert_to_router_map(experts, routers) == expected
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("stacked", [False, True])
+def test_pruner_associates_multiple_layers(tmp_path, stacked):
+    tensors = {}
+    for layer, scores in [(1, [1.0, 4.0, 2.0, 3.0]), (10, [4.0, 2.0, 3.0, 1.0])]:
+        prefix = f"model.layers.{layer}.mlp"
+        tensors[f"{prefix}.gate.weight"] = torch.tensor(scores).reshape(4, 1)
+        weight = torch.arange(16).reshape(4, 2, 2).float() + layer * 100
+        if stacked:
+            tensors[f"{prefix}.experts.up_proj.weight"] = weight
+        else:
+            for expert in range(4):
+                tensors[f"{prefix}.experts.{expert}.up_proj.weight"] = weight[expert]
+    save_file(tensors, tmp_path / "model.safetensors")
+    (tmp_path / "config.json").write_text('{"num_local_experts": 4}', encoding="utf-8")
+
+    pruner = MagnitudeExpertPruner.from_pretrained(
+        tmp_path,
+        router_pattern=r"\.gate\.weight$",
+        expert_pattern=r"\.experts\.",
+        sparsity=0.5,
+    )
+    result = pruner.process(tensors)
+    for layer, retained in [(1, [1, 3]), (10, [0, 2])]:
+        prefix = f"model.layers.{layer}.mlp"
+        router = f"{prefix}.gate.weight"
+        assert pruner.retained_experts[router] == retained
+        assert torch.equal(result[router], tensors[router][retained])
+        if stacked:
+            name = f"{prefix}.experts.up_proj.weight"
+            assert pruner.expert_to_router[name] == router
+            assert torch.equal(result[name], tensors[name][retained])
+        else:
+            for new_index, old_index in enumerate(retained):
+                old_name = f"{prefix}.experts.{old_index}.up_proj.weight"
+                new_name = f"{prefix}.experts.{new_index}.up_proj.weight"
+                assert pruner.expert_to_router[old_name] == router
+                assert torch.equal(result[new_name], tensors[old_name])
 
 
 @pytest.fixture
