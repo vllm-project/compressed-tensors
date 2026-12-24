@@ -174,6 +174,9 @@ class BaseCompressor(RegistryMixin, ABC):
         """
         if scheme.input_activations and scheme.input_activations.symmetric:
             state_dict.pop("input_zero_point", None)
+            # attention modules quantize queries, keys and values with input args
+            for base_name in ("q", "k", "v"):
+                state_dict.pop(f"{base_name}_zero_point", None)
         if scheme.weights and scheme.weights.symmetric:
             state_dict.pop("weight_zero_point", None)
         if scheme.output_activations and scheme.output_activations.symmetric:

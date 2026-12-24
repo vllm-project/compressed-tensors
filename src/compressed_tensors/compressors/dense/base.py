@@ -31,13 +31,13 @@ class DenseCompressor(BaseCompressor):
         """
         Compress a per-module state dict.
 
-        For dense models, this is a no-op.
+        For dense models, this only removes zero points of symmetric schemes.
 
         :param state_dict: local-name state dict (weight, ...)
-        :param scheme: quantization scheme (unused)
-        :return: unmodified state dict
+        :param scheme: quantization scheme containing quantization parameters
+        :return: state dict without symmetric zero points
         """
-        return state_dict
+        return cls._remove_symmetric_zp(dict(state_dict), scheme)
 
     @classmethod
     def decompress(

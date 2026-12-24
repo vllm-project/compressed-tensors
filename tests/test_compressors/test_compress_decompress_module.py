@@ -191,3 +191,79 @@ def test_decompress_module_can_clear_quantization_metadata():
     assert not hasattr(module, "quantization_scheme")
     assert not hasattr(module, "quantization_status")
     assert not hasattr(module.forward, "__wrapped__")
+
+
+@pytest.mark.parametrize("symmetric", [True, False])
+def test_dense_compress_removes_symmetric_zero_points(symmetric):
+    module = nn.Linear(64, 64, bias=False)
+    scheme = QuantizationScheme(
+        targets=["Linear"],
+        input_activations=QuantizationArgs(
+            num_bits=8, strategy="tensor", symmetric=symmetric
+        ),
+    )
+    initialize_module_for_quantization(module, scheme)
+    assert hasattr(module, "input_zero_point")
+
+    compress_module(module)
+
+    assert module.quantization_scheme.format == CompressionFormat.dense
+    state_dict = get_direct_state_dict(module)
+    assert "input_scale" in state_dict
+    assert ("input_zero_point" in state_dict) is not symmetric
+
+
+@pytest.mark.parametrize("symmetric", [True, False])
+def test_dense_compress_removes_symmetric_attention_zero_points(symmetric):
+    from transformers import LlamaConfig, LlamaForCausalLM
+
+    config = LlamaConfig(
+        hidden_size=64,
+        intermediate_size=128,
+        num_hidden_layers=1,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        vocab_size=128,
+    )
+    model = LlamaForCausalLM(config)
+    apply_quantization_config(
+        model,
+        QuantizationConfig(
+            config_groups={
+                "attention": QuantizationScheme(
+                    targets=["LlamaAttention"],
+                    input_activations=QuantizationArgs(
+                        num_bits=8, strategy="tensor", symmetric=symmetric
+                    ),
+                )
+            }
+        ),
+    )
+    attention = model.model.layers[0].self_attn
+    assert hasattr(attention, "q_zero_point")
+
+    ModelCompressor.from_pretrained_model(model).compress_model(model)
+
+    state_dict = get_direct_state_dict(attention)
+    for base_name in ("q", "k", "v"):
+        assert f"{base_name}_scale" in state_dict
+        assert (f"{base_name}_zero_point" in state_dict) is not symmetric
+
+
+@pytest.mark.parametrize("symmetric", [True, False])
+def test_dense_compress_removes_symmetric_weight_zero_points(symmetric):
+    module = nn.Linear(64, 64, bias=False)
+    scheme = QuantizationScheme(
+        targets=["Linear"],
+        weights=QuantizationArgs(num_bits=8, strategy="channel", symmetric=symmetric),
+        format=CompressionFormat.dense.value,
+    )
+    initialize_module_for_quantization(module, scheme)
+    assert hasattr(module, "weight_zero_point")
+
+    compress_module(module)
+
+    assert module.quantization_scheme.format == CompressionFormat.dense
+    state_dict = get_direct_state_dict(module)
+    assert "weight" in state_dict
+    assert ("weight_zero_point" in state_dict) is not symmetric
