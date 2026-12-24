@@ -128,7 +128,9 @@ def test_compress_and_decompress_mx_scale_bounds():
     ]
 
     # Float64 values strictly above 2^127 must clamp to 254, not wrap around.
-    scales_f64 = torch.tensor([2.0**128, 2.0**129, 2.0**-200], dtype=torch.float64)
+    scales_f64 = torch.tensor(
+        [2.0**128, 2.0**129, 2.0**-200], dtype=torch.float64
+    )
     assert compress_mx_scale(scales_f64, torch.uint8).tolist() == [254, 254, 0]
 
     # All 256 E8M0 uint8 codes: 0..254 are 2^(e-127), 255 is NaN.
