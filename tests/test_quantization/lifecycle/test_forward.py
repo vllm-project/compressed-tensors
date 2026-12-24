@@ -1246,3 +1246,169 @@ def test_calculate_range_memoized_on_field_values():
     q_min_8, q_max_8 = calculate_range(QuantizationArgs(num_bits=8, type="int"), device)
     assert q_min_8.item() == -128.0
     assert q_max_8.item() == 127.0
+
+
+@pytest.mark.parametrize("preset", ["NVFP4", "MXFP4", "MXFP8"])
+def test_group_linear_1d_input_matches_2d_single_row(preset):
+    """1D inputs (cols,) to group/tensor-group quantized Linear layers must
+    produce 1D outputs (out_features,) matching the squeezed 2D result."""
+    from compressed_tensors.quantization import preset_name_to_scheme
+
+    torch.manual_seed(0)
+    layer = Linear(128, 64, bias=False)
+    initialize_module_for_quantization(layer, preset_name_to_scheme(preset, ["Linear"]))
+    if hasattr(layer, "weight_scale"):
+        layer.weight_scale.data.fill_(1.0)
+    if hasattr(layer, "weight_global_scale"):
+        layer.weight_global_scale.data.fill_(1.0)
+    if hasattr(layer, "input_global_scale"):
+        layer.input_global_scale.data.fill_(1.0)
+
+    x_1d = torch.randn(128)
+    y_1d = layer(x_1d)
+    y_2d = layer(x_1d.unsqueeze(0)).squeeze(0)
+
+    assert y_1d.shape == (64,)
+    torch.testing.assert_close(y_1d, y_2d)
+
+
+@pytest.mark.parametrize("leading_shape", [(), (2,), (4,), (2, 3)])
+def test_static_group_1d_scale_broadcasts_over_leading_dims(leading_shape):
+    """Static GROUP 1D scales of shape (num_groups,) must broadcast across all
+    leading dimensions (including batch == num_groups) without transposing."""
+    from compressed_tensors.quantization import QuantizationScheme, dequantize, quantize
+
+    torch.manual_seed(0)
+    args = QuantizationArgs(
+        num_bits=8,
+        type="int",
+        strategy=QuantizationStrategy.GROUP,
+        group_size=32,
+        symmetric=True,
+        dynamic=False,
+    )
+    layer = Linear(128, 64, bias=False)
+    initialize_module_for_quantization(
+        layer, QuantizationScheme(targets=["Linear"], input_activations=args)
+    )
+    scale = torch.tensor([0.05, 0.1, 0.2, 0.4])  # shape (num_groups=4,)
+    layer.input_scale.data.copy_(scale)
+
+    x = torch.randn(*leading_shape, 128)
+    expected_scale = scale.reshape(*((1,) * len(leading_shape)), 4).expand(
+        *leading_shape, 4
+    )
+
+    out_fq = fake_quantize(x, layer.input_scale, layer.input_zero_point, args)
+    ref_fq = fake_quantize(x, expected_scale, None, args)
+    assert out_fq.shape == x.shape
+    torch.testing.assert_close(out_fq, ref_fq, rtol=0, atol=0)
+
+    out_q = quantize(x, layer.input_scale, None, args, dtype=torch.int8)
+    ref_q = quantize(x, expected_scale, None, args, dtype=torch.int8)
+    assert out_q.shape == x.shape
+    assert torch.equal(out_q, ref_q)
+
+    out_dq = dequantize(out_q, layer.input_scale, None, args, dtype=x.dtype)
+    ref_dq = dequantize(ref_q, expected_scale, None, args, dtype=x.dtype)
+    assert out_dq.shape == x.shape
+    torch.testing.assert_close(out_dq, ref_dq, rtol=0, atol=0)
+
+
+def test_group_quant_scalar_and_legacy_1d_per_row_scales():
+    """0D scalar scales and legacy 1D per-row scales (when num_groups == 1)
+    both work without IndexError or shape corruption."""
+    torch.manual_seed(0)
+    args = QuantizationArgs(
+        num_bits=8,
+        type="int",
+        strategy=QuantizationStrategy.GROUP,
+        group_size=32,
+        symmetric=False,
+    )
+
+    # 0D scalar scale on 1D and 2D inputs
+    scalar_scale = torch.tensor(0.1)
+    scalar_zp = torch.tensor(2.0)
+    for shape in ((64,), (3, 64)):
+        x = torch.randn(*shape)
+        out = fake_quantize(x, scalar_scale, scalar_zp, args)
+        ref = fake_quantize(
+            x,
+            scalar_scale.expand(*shape[:-1], 2),
+            scalar_zp.expand(*shape[:-1], 2),
+            args,
+        )
+        assert out.shape == shape
+        torch.testing.assert_close(out, ref, rtol=0, atol=0)
+
+    # Legacy 1D per-row scale (rows,) when columns == group_size (num_groups == 1)
+    x_single_group = torch.randn(5, 32)
+    row_scale = torch.tensor([0.05, 0.1, 0.15, 0.2, 0.25])
+    row_zp = torch.tensor([1.0, 2.0, 3.0, 4.0, 5.0])
+    out_legacy = fake_quantize(x_single_group, row_scale, row_zp, args)
+    ref_legacy = fake_quantize(
+        x_single_group, row_scale.unsqueeze(1), row_zp.unsqueeze(1), args
+    )
+    assert out_legacy.shape == (5, 32)
+    torch.testing.assert_close(out_legacy, ref_legacy, rtol=0, atol=0)
+
+
+def test_quantize_triton_req_rejects_non_3d_group_shapes(monkeypatch):
+    """_quantize_triton_req must fall back to PyTorch when group inputs/scales
+    do not match the 3D (rows, num_groups, group_size) Triton kernel layout."""
+    from compressed_tensors.quantization.lifecycle import forward_helpers
+
+    monkeypatch.setattr(forward_helpers, "triton_req", lambda *a, **k: True)
+    args = QuantizationArgs(
+        num_bits=8,
+        type="int",
+        strategy=QuantizationStrategy.GROUP,
+        group_size=32,
+        symmetric=True,
+    )
+    q_min, q_max = calculate_range(args, torch.device("cpu"))
+
+    # Standard 2D input unflattened to 3D with matching (rows, num_groups, 1) scale
+    assert forward_helpers._quantize_triton_req(
+        torch.randn(4, 2, 32), torch.ones(4, 2, 1), None, q_min, q_max, args
+    )
+    # 1D input unflattened to 2D
+    assert not forward_helpers._quantize_triton_req(
+        torch.randn(2, 32), torch.ones(2, 1), None, q_min, q_max, args
+    )
+    # 3D input unflattened to 4D
+    assert not forward_helpers._quantize_triton_req(
+        torch.randn(2, 3, 2, 32), torch.ones(2, 3, 2, 1), None, q_min, q_max, args
+    )
+    # Static 1D scale (num_groups, 1) with 3D unflattened input
+    assert not forward_helpers._quantize_triton_req(
+        torch.randn(4, 2, 32), torch.ones(2, 1), None, q_min, q_max, args
+    )
+    # Non-singleton trailing scale dim or mismatched zero_point shape
+    assert not forward_helpers._quantize_triton_req(
+        torch.randn(4, 2, 32), torch.ones(4, 2, 32), None, q_min, q_max, args
+    )
+    assert not forward_helpers._quantize_triton_req(
+        torch.randn(4, 2, 32),
+        torch.ones(4, 2, 1),
+        torch.zeros(2, 1),
+        q_min,
+        q_max,
+        args,
+    )
+    # TENSOR_GROUP follows the same 3D Triton shape contract
+    tg_args = QuantizationArgs(
+        num_bits=4,
+        type="float",
+        strategy=QuantizationStrategy.TENSOR_GROUP,
+        group_size=16,
+        symmetric=True,
+    )
+    tg_qmin, tg_qmax = calculate_range(tg_args, torch.device("cpu"))
+    assert forward_helpers._quantize_triton_req(
+        torch.randn(4, 2, 16), torch.ones(4, 2, 1), None, tg_qmin, tg_qmax, tg_args
+    )
+    assert not forward_helpers._quantize_triton_req(
+        torch.randn(2, 16), torch.ones(2, 1), None, tg_qmin, tg_qmax, tg_args
+    )

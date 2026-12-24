@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from math import ceil
-
 import torch
 from compressed_tensors.quantization.quant_args import (
     QuantizationArgs,
@@ -133,19 +131,33 @@ def _process_group(
     output_dtype = dtype if dtype is not None else x.dtype
     columns = x.shape[-1]
 
-    while scale.ndim < 2:
-        scale = scale.unsqueeze(1)
-        zero_point = zero_point.unsqueeze(1) if zero_point is not None else None
-
     if columns % group_size != 0:
         raise ValueError(
             "tensor column shape must be divisble "
             f"by the given group_size {group_size} but got {columns}"
         )
 
+    num_groups = columns // group_size
+    # Preserve legacy 1D per-row scale (rows,) when there is one group per row;
+    # 1D (num_groups,) and 0D scalar scales broadcast directly with
+    # (*leading, num_groups, group_size) once unsqueezed on dim=-1 below.
+    if (
+        scale.ndim == 1
+        and x.ndim == 2
+        and num_groups == 1
+        and scale.shape[0] == x.shape[0]
+        and scale.shape[0] != 1
+    ):
+        scale = scale.unsqueeze(1)
+        if (
+            zero_point is not None
+            and zero_point.ndim == 1
+            and zero_point.shape[0] == x.shape[0]
+        ):
+            zero_point = zero_point.unsqueeze(1)
+
     # reshape last dim into (num_groups, group_size)
-    reshaped_dims = (ceil(x.shape[-1] / group_size), group_size)
-    x = x.unflatten(-1, reshaped_dims)
+    x = x.unflatten(-1, (num_groups, group_size))
 
     output = _apply_quantize_op(
         x,
@@ -386,10 +398,24 @@ def _quantize_triton_req(
     dtype: torch.dtype | None = None,
     global_scale: torch.Tensor | None = None,
 ) -> bool:
-    return triton_req(x) and (
-        not _needs_fp8(x, scale, zero_point, global_scale, args=args)
-        or _is_fp8_supported(x.device)
-    )
+    if not (
+        triton_req(x)
+        and (
+            not _needs_fp8(x, scale, zero_point, global_scale, args=args)
+            or _is_fp8_supported(x.device)
+        )
+    ):
+        return False
+    if args.strategy in (
+        QuantizationStrategy.GROUP,
+        QuantizationStrategy.TENSOR_GROUP,
+    ):
+        expected_scale_shape = (*x.shape[:2], 1)
+        if x.ndim != 3 or scale.shape != expected_scale_shape:
+            return False
+        if zero_point is not None and zero_point.shape != expected_scale_shape:
+            return False
+    return True
 
 
 @torch.no_grad()
