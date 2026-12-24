@@ -125,13 +125,21 @@ def calculate_qparams(
 
     # 5. Update any 0s with small values to
     # prevent div by 0
-    eps = _get_dtype_eps(
-        dtype=(
-            quantization_args.scale_dtype
-            if quantization_args.scale_dtype is not None
-            else scales.dtype
+    if should_generate_mx_scales(args=quantization_args):
+        # MX scales have already been converted from uint8 E8M0 exponents back
+        # to floating-point powers of 2 in scales.dtype; clamp underflowed zeros
+        # to the smallest positive power of 2 in scales.dtype instead of
+        # _get_dtype_eps(torch.uint8) == 1.
+        finfo = torch.finfo(scales.dtype)
+        eps = finfo.tiny * finfo.eps
+    else:
+        eps = _get_dtype_eps(
+            dtype=(
+                quantization_args.scale_dtype
+                if quantization_args.scale_dtype is not None
+                else scales.dtype
+            )
         )
-    )
     scales = torch.where(
         scales == 0,
         torch.tensor(eps, dtype=scales.dtype, device=device),

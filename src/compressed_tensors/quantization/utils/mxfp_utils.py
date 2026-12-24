@@ -6,7 +6,6 @@ import math
 import torch
 from compressed_tensors.quantization.quant_args import (
     BFLOAT16_DATA,
-    FLOAT16_DATA,
     FLOAT32_DATA,
     FLOAT64_DATA,
     FP4_E2M1_DATA,
@@ -92,14 +91,15 @@ def round_to_power_2(
         sets the threshold for rounding up to the next power of 2
     """
     scale_dtype = x.dtype
+    if scale_dtype is torch.float16:
+        # Promote float16 to float32 so subnormals (< 2^-14) are normalized
+        # before bit-masking their exponent bits.
+        return round_to_power_2(x.to(torch.float32), elem_mantissa).to(torch.float16)
+
     if scale_dtype is torch.bfloat16:
         int_dtype = torch.uint16
         mantissa = BFLOAT16_DATA.mantissa
         exponent = BFLOAT16_DATA.exponent
-    elif scale_dtype is torch.float16:
-        int_dtype = torch.uint16
-        mantissa = FLOAT16_DATA.mantissa
-        exponent = FLOAT16_DATA.exponent
     elif scale_dtype is torch.float32:
         int_dtype = torch.uint32
         mantissa = FLOAT32_DATA.mantissa
@@ -147,6 +147,10 @@ def generate_mx_scales(x: torch.Tensor, num_bits: int = 4) -> torch.Tensor:
     # E2M3's max has an all-ones mantissa, so rounding with its mantissa width
     # bumps the exponent only when the group max would round past 7.5
     mantissa = FP6_E2M3_DATA.mantissa if num_bits == 6 else FP4_E2M1_DATA.mantissa
+    # Promote float16 to float32 so subnormals (< 2^-14) are normalized and
+    # large values (>= 57344) can round up to 2^16 without overflowing to inf
+    # before subtracting the element-format offset.
+    work_x = x.to(torch.float32) if x.dtype is torch.float16 else x
     # Round to closest power of 2
-    scale_power_2 = round_to_power_2(x, mantissa)
-    return 127 + torch.floor(torch.log2(scale_power_2)) - offset
+    scale_power_2 = round_to_power_2(work_x, mantissa)
+    return (127 + torch.floor(torch.log2(scale_power_2)) - offset).to(x.dtype)
