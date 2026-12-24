@@ -89,7 +89,7 @@ class QuantizationScheme(BaseModel, use_enum_values=True):
             if outputs.actorder is not None:
                 raise ValueError("Cannot apply actorder to output activations")
 
-        if format == CompressionFormat.mixed_precision:
+        if compression_format == CompressionFormat.mixed_precision:
             raise ValueError(
                 "mixed-precision cannot be set as a format for a QuantizationScheme"
             )
