@@ -8,7 +8,6 @@ from compressed_tensors.transform.utils.matrix import (
     apply_transform_weight,
     get_transform_size,
 )
-from compressed_tensors.utils.helpers import ParameterizedDefaultDict
 from compressed_tensors.utils.offload import get_offloaded_device
 from torch import Tensor, device, dtype
 from torch.nn import Module, Parameter
@@ -26,8 +25,9 @@ class RandomMatrixFactory(TransformFactory):
 
     def __init__(self, name: str, scheme: TransformScheme, seed: int | None = None):
         super().__init__(name, scheme, seed)
-        self.weights = ParameterizedDefaultDict(self._create_weight)
-        self.inverses = ParameterizedDefaultDict(self._create_inverse)
+        self.weights: dict[int, Parameter] = {}
+        self.inverses: dict[int, Parameter] = {}
+        self.online_weights: dict[tuple[int, bool], Parameter] = {}
 
     def create_transform(self, module: Module, args: TransformArgs):
         """
@@ -39,12 +39,39 @@ class RandomMatrixFactory(TransformFactory):
         """
         size = get_transform_size(module, args.location, self.scheme.head_dim)
         device = get_offloaded_device(module)
-        precision = self.scheme.precision if args.is_online() else torch.float64
 
-        factory_kwargs = {"device": device, "precision": precision}
-        weight = self.weights.get(size, factory_kwargs=factory_kwargs)
+        if self.scheme.requires_grad:
+            if size not in self.weights:
+                self.weights[size] = self._create_weight(
+                    size, device, self.scheme.precision
+                )
+            weight = self.weights[size]
+            if args.inverse:
+                if size not in self.inverses:
+                    self.inverses[size] = self._create_inverse(weight)
+                weight = self.inverses[size]
+            return RandomMatrixTransform(weight, self.scheme, args, type(module))
+
+        # Construct canonical offline weights and their inverses in float64,
+        # then derive cached online weights in scheme.precision.
+        if size not in self.weights:
+            self.weights[size] = self._create_weight(size, device, torch.float64)
+        base_weight = self.weights[size]
         if args.inverse:
-            weight = self.inverses[weight]
+            if size not in self.inverses:
+                self.inverses[size] = self._create_inverse(base_weight)
+            base_weight = self.inverses[size]
+
+        if args.is_online() and self.scheme.precision != torch.float64:
+            key = (size, args.inverse)
+            if key not in self.online_weights:
+                self.online_weights[key] = Parameter(
+                    base_weight.data.to(dtype=self.scheme.precision),
+                    requires_grad=False,
+                )
+            weight = self.online_weights[key]
+        else:
+            weight = base_weight
 
         return RandomMatrixTransform(weight, self.scheme, args, type(module))
 

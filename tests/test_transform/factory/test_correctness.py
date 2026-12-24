@@ -445,3 +445,138 @@ def test_random_matrix_device_handling(cuda_default):
     # Verify that transforms were created on CUDA
     assert input_tfm.weight.device.type == "cuda"
     torch.set_default_device(cur_default)
+
+
+@pytest.mark.parametrize("type", ("hadamard", "random-hadamard", "random-matrix"))
+@pytest.mark.parametrize("randomize", (True, False))
+@pytest.mark.parametrize("online_first", (False, True))
+def test_factory_precision_isolated_between_online_and_offline(
+    type, randomize, online_first
+):
+    """Offline transforms must always use float64 and online transforms must
+    always use scheme.precision, regardless of creation order, while still
+    sharing the underlying rotation matrix and online Parameter instances."""
+    torch.manual_seed(0)
+    layer_a = torch.nn.Linear(8, 8, bias=False)
+    layer_b = torch.nn.Linear(8, 8, bias=False)
+    scheme = TransformScheme(
+        type=type,
+        randomize=randomize,
+        precision=torch.bfloat16,
+    )
+    factory = TransformFactory.from_scheme(scheme, name="R", seed=0)
+
+    offline_args = TransformArgs(
+        targets="Linear", location="weight_input", inverse=True
+    )
+    online_args = TransformArgs(targets="Linear", location="input")
+
+    if online_first:
+        online_a = factory.create_transform(layer_a, online_args)
+        offline_a = factory.create_transform(layer_a, offline_args)
+    else:
+        offline_a = factory.create_transform(layer_a, offline_args)
+        online_a = factory.create_transform(layer_a, online_args)
+    online_b = factory.create_transform(layer_b, online_args)
+
+    assert offline_a.weight.dtype == torch.float64
+    assert online_a.weight.dtype == torch.bfloat16
+    assert online_a.weight is online_b.weight
+    if hasattr(online_a, "perm"):
+        assert online_a.perm is offline_a.perm
+        assert online_a.perm is online_b.perm
+
+    # Verify paired online + offline transforms derive from the exact same matrix
+    if type == "random-matrix":
+        torch.testing.assert_close(
+            online_a.weight.to(torch.float64) @ offline_a.weight,
+            torch.eye(8, dtype=torch.float64),
+            rtol=0.0,
+            atol=5e-2,
+        )
+        # Verify online(inverse=True) is cached separately from online(inverse=False)
+        online_inv_args = TransformArgs(
+            targets="Linear", location="input", inverse=True
+        )
+        online_inv_a = factory.create_transform(layer_a, online_inv_args)
+        online_inv_b = factory.create_transform(layer_b, online_inv_args)
+        assert online_inv_a.weight.dtype == torch.bfloat16
+        assert online_inv_a.weight is online_inv_b.weight
+        assert online_inv_a.weight is not online_a.weight
+        assert torch.equal(
+            online_inv_a.weight, offline_a.weight.to(dtype=torch.bfloat16)
+        )
+    else:
+        assert torch.equal(online_a.weight, offline_a.weight.to(dtype=torch.bfloat16))
+        x = torch.randn(4, 8, dtype=torch.float32)
+        ref = layer_a(x)
+        w_fused = offline_a(layer_a.weight.data)
+        y = online_a(x) @ w_fused.T
+        torch.testing.assert_close(y, ref, rtol=1e-2, atol=2e-2)
+
+
+@pytest.mark.parametrize("type", ("hadamard", "random-hadamard"))
+def test_hadamard_online_only_skips_float64_allocation(type):
+    """Online-only Hadamard factories should not allocate an unused float64 weight."""
+    layer = torch.nn.Linear(8, 8, bias=False)
+    scheme = TransformScheme(type=type, precision=torch.bfloat16)
+    factory = TransformFactory.from_scheme(scheme, name="R", seed=0)
+
+    t_online = factory.create_transform(
+        layer, TransformArgs(targets="Linear", location="input")
+    )
+
+    assert t_online.weight.dtype == torch.bfloat16
+    assert factory.weights == {}
+    assert set(factory.online_weights.keys()) == {8}
+
+
+@pytest.mark.parametrize("type", ("hadamard", "random-hadamard", "random-matrix"))
+@pytest.mark.parametrize("online_first", (False, True))
+def test_factory_requires_grad_shares_single_trainable_parameter(type, online_first):
+    """When requires_grad=True, paired online and offline transforms share one
+    trainable Parameter in scheme.precision regardless of creation order."""
+    layer = torch.nn.Linear(8, 8, bias=False)
+    scheme = TransformScheme(
+        type=type,
+        precision=torch.bfloat16,
+        requires_grad=True,
+    )
+    factory = TransformFactory.from_scheme(scheme, name="R", seed=0)
+
+    offline_args = TransformArgs(targets="Linear", location="weight_input")
+    online_args = TransformArgs(targets="Linear", location="input")
+    if online_first:
+        t_online = factory.create_transform(layer, online_args)
+        t_offline = factory.create_transform(layer, offline_args)
+    else:
+        t_offline = factory.create_transform(layer, offline_args)
+        t_online = factory.create_transform(layer, online_args)
+
+    assert t_online.weight is t_offline.weight
+    assert t_online.weight.dtype == torch.bfloat16
+    assert t_online.weight.requires_grad
+
+
+@pytest.mark.parametrize("type", ("hadamard", "random-hadamard", "random-matrix"))
+def test_factory_float64_precision_shares_online_and_offline_weight(type):
+    """When scheme.precision is float64 and requires_grad=False, online and
+    offline transforms share the same cached float64 Parameter even across devices."""
+    layer_cpu = torch.nn.Linear(8, 8, bias=False)
+    layer_meta = torch.nn.Linear(8, 8, bias=False, device="meta")
+    scheme = TransformScheme(type=type, precision=torch.float64)
+    factory = TransformFactory.from_scheme(scheme, name="R", seed=0)
+
+    t_offline = factory.create_transform(
+        layer_cpu, TransformArgs(targets="Linear", location="weight_input")
+    )
+    t_online_cpu = factory.create_transform(
+        layer_cpu, TransformArgs(targets="Linear", location="input")
+    )
+    t_online_meta = factory.create_transform(
+        layer_meta, TransformArgs(targets="Linear", location="input")
+    )
+
+    assert t_online_cpu.weight is t_offline.weight
+    assert t_online_meta.weight is t_offline.weight
+    assert t_online_cpu.weight.dtype == torch.float64

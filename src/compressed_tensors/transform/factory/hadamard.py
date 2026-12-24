@@ -27,7 +27,8 @@ class HadamardFactory(TransformFactory):
 
     def __init__(self, name: str, scheme: TransformScheme, seed: int | None = None):
         super().__init__(name, scheme, seed)
-        self.weights = ParameterizedDefaultDict(self._create_weight)
+        self.weights: dict[int, Parameter] = {}
+        self.online_weights: dict[int, Parameter] = {}
         self.perms = ParameterizedDefaultDict(self._create_permutation)
 
     def create_transform(self, module: Module, args: TransformArgs):
@@ -41,16 +42,44 @@ class HadamardFactory(TransformFactory):
         size = get_transform_size(module, args.location, self.scheme.head_dim)
         exec_device = get_execution_device(module)
         device = get_offloaded_device(module)
-        precision = self.scheme.precision if args.is_online() else torch.float64
 
-        factory_kwargs = {
-            "device": device,
-            "construct_device": exec_device,
-            "precision": precision,
-        }
-        weight = self.weights.get(size, factory_kwargs=factory_kwargs)
-        # TODO: permutations should be keyed by fused modules, not weight
-        perm = self.perms[weight] if self.scheme.randomize else None
+        if self.scheme.requires_grad or self.scheme.precision == torch.float64:
+            if size not in self.weights:
+                self.weights[size] = self._create_weight(
+                    size, device, exec_device, self.scheme.precision
+                )
+            weight = self.weights[size]
+        elif args.is_online():
+            if size not in self.online_weights:
+                if size in self.weights:
+                    # Cast cached offline float64 weight without re-sampling
+                    self.online_weights[size] = Parameter(
+                        self.weights[size].data.to(dtype=self.scheme.precision),
+                        requires_grad=False,
+                    )
+                else:
+                    # Construct directly in scheme.precision to avoid unused float64
+                    # allocations for online-only schemes
+                    self.online_weights[size] = self._create_weight(
+                        size, device, exec_device, self.scheme.precision
+                    )
+            weight = self.online_weights[size]
+        else:
+            if size not in self.weights:
+                if size in self.online_weights:
+                    # Hadamard entries are exact {-1, +1}; cast to float64 directly
+                    self.weights[size] = Parameter(
+                        self.online_weights[size].data.to(dtype=torch.float64),
+                        requires_grad=False,
+                    )
+                else:
+                    self.weights[size] = self._create_weight(
+                        size, device, exec_device, torch.float64
+                    )
+            weight = self.weights[size]
+
+        # TODO: permutations should be keyed by fused modules, not size
+        perm = self.perms[size] if self.scheme.randomize else None
         return HadamardTransform(weight, perm, self.scheme, args, type(module))
 
     def _create_weight(
@@ -64,8 +93,8 @@ class HadamardFactory(TransformFactory):
         data = data.to(device=device)
         return Parameter(data, requires_grad=self.scheme.requires_grad)
 
-    def _create_permutation(self, weight: Parameter) -> Parameter:
-        data = torch.randperm(weight.size(0), generator=self.generator)
+    def _create_permutation(self, size: int) -> Parameter:
+        data = torch.randperm(size, generator=self.generator)
         return Parameter(data, requires_grad=False)
 
 
