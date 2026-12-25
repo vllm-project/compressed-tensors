@@ -18,11 +18,11 @@ from loguru import logger
 
 from .moe_expert_packer_helpers import (
     build_output_tensors,
+    pack_weight_shape,
     repack_ignore,
     repack_target,
     validate_linearized,
 )
-
 
 __all__ = ["MoEExpertPacker"]
 
@@ -165,13 +165,16 @@ class MoEExpertPacker(Converter):
                     f"Cannot pack {output_tensor.name!r}: "
                     f"missing expert tensors {missing}"
                 )
-            # stack each projection over experts, then concatenate the
-            # projections along the output-feature dim (a no-op when there is one)
-            stacked = [
-                torch.stack([tensors[m] for m in group])
-                for group in output_tensor.sources
-            ]
-            result[output_tensor.name] = torch.cat(stacked, dim=1).contiguous()
+            if output_tensor.name.endswith(".weight_shape"):
+                result[output_tensor.name] = pack_weight_shape(output_tensor, tensors)
+            else:
+                # stack each projection over experts, then concatenate the
+                # projections along the output-feature dim (a no-op when there is one)
+                stacked = [
+                    torch.stack([tensors[m] for m in group])
+                    for group in output_tensor.sources
+                ]
+                result[output_tensor.name] = torch.cat(stacked, dim=1).contiguous()
             consumed.update(output_tensor.members)
 
         for name, tensor in tensors.items():
