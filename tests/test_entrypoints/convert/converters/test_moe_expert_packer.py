@@ -11,6 +11,7 @@ from compressed_tensors.entrypoints.convert.converters.moe_expert_packer import 
 from safetensors import safe_open
 from safetensors.torch import save_file
 
+
 NUM_EXPERTS = 4
 OUT = 6
 IN = 8

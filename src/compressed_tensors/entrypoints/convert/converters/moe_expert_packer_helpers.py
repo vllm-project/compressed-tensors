@@ -11,6 +11,7 @@ from compressed_tensors.utils.consolidate import consolidate_module_names
 from compressed_tensors.utils.moe import find_expert_index
 from safetensors import safe_open
 
+
 __all__ = [
     "OutputTensor",
     "build_output_tensors",
