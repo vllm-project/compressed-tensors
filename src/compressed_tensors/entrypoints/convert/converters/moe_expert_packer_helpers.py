@@ -6,6 +6,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+import torch
 from compressed_tensors.utils.consolidate import consolidate_module_names
 from compressed_tensors.utils.moe import find_expert_index
 from safetensors import safe_open
@@ -14,6 +15,7 @@ from safetensors import safe_open
 __all__ = [
     "OutputTensor",
     "build_output_tensors",
+    "pack_weight_shape",
     "replace_segment",
     "repack_ignore",
     "repack_target",
@@ -178,3 +180,63 @@ def validate_linearized(groups, weight_map, model_files):
             f"Expert tensor {anchor} is already {ndim}D; experts appear to be "
             "packed already, nothing to repack."
         )
+
+
+def pack_weight_shape(
+    output_tensor: OutputTensor, tensors: dict[str, torch.Tensor]
+) -> torch.Tensor:
+    """
+    Build the 1D ``[num_experts, total_out, in_features]`` ``weight_shape`` tensor
+    for a stacked (and optionally gate+up fused) pack-quantized expert weight.
+    """
+    first = tensors[output_tensor.anchor]
+    if first.ndim != 1 or first.shape[0] != 2:
+        raise ValueError(
+            f"Cannot pack {output_tensor.name!r}: expected per-expert 2D "
+            f"weight_shape of shape (2,), got {tuple(first.shape)} from "
+            f"{output_tensor.anchor!r}"
+        )
+    if first.device.type == "meta":
+        for member in output_tensor.members:
+            t = tensors[member]
+            if t.shape != (2,):
+                raise ValueError(
+                    f"Cannot pack {output_tensor.name!r}: expected per-expert "
+                    f"weight_shape of shape (2,), got {tuple(t.shape)} from {member!r}"
+                )
+        return torch.empty((3,), dtype=first.dtype, device="meta")
+
+    num_experts = len(output_tensor.sources[0])
+    total_out = 0
+    in_features: int | None = None
+    for group in output_tensor.sources:
+        ref = tensors[group[0]]
+        if ref.shape != (2,):
+            raise ValueError(
+                f"Cannot pack {output_tensor.name!r}: expected per-expert "
+                f"weight_shape of shape (2,), got {tuple(ref.shape)} from {group[0]!r}"
+            )
+        for member in group[1:]:
+            cur = tensors[member]
+            if cur.shape != (2,) or not torch.equal(cur, ref):
+                raise ValueError(
+                    f"Cannot pack {output_tensor.name!r}: expert weight_shape "
+                    f"mismatch between {group[0]!r} ({ref.tolist()}) and "
+                    f"{member!r} ({cur.tolist()})"
+                )
+        proj_out, proj_in = int(ref[0].item()), int(ref[1].item())
+        if in_features is None:
+            in_features = proj_in
+        elif proj_in != in_features:
+            raise ValueError(
+                f"Cannot pack {output_tensor.name!r}: fused projections disagree "
+                f"on in_features ({in_features} vs {proj_in} from {group[0]!r})"
+            )
+        total_out += proj_out
+
+    assert in_features is not None
+    return torch.tensor(
+        [num_experts, total_out, in_features],
+        dtype=first.dtype,
+        device=first.device,
+    )

@@ -299,9 +299,11 @@ def test_convert_checkpoint_shard_of_only_dependencies(mock_2d_moe_checkpoint):
     index = {
         "metadata": {"total_size": 0},
         "weight_map": {
-            name: "model-00001.safetensors"
-            if name in anchors
-            else "model-00002.safetensors"
+            name: (
+                "model-00001.safetensors"
+                if name in anchors
+                else "model-00002.safetensors"
+            )
             for name in tensors
         },
     }
@@ -517,3 +519,156 @@ def test_update_config_regex_targets_not_fused(mock_2d_moe_checkpoint):
         r"re:^model\.layers\.(?:0|1)\.mlp\.experts\.up_proj\Z",
         r"re:^model\.layers\.(?:0|1)\.mlp\.experts\.gate_proj\Z",
     ]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("fuse_gate_up", [True, False])
+@pytest.mark.parametrize("symmetric", [True, False])
+def test_pack_quantized_weight_shape_roundtrip_and_meta(fuse_gate_up, symmetric):
+    """Pack-quantized (e.g. W4A16) experts must rebuild 1D [E, out, in]
+    weight_shape so PackedQuantizationCompressor.decompress round-trips."""
+    from compressed_tensors.compressors.pack_quantized.base import (
+        PackedQuantizationCompressor,
+    )
+    from compressed_tensors.quantization import QuantizationArgs, QuantizationScheme
+    from compressed_tensors.quantization.utils.helpers import calculate_qparams
+
+    torch.manual_seed(0)
+    args = QuantizationArgs(
+        num_bits=4,
+        type="int",
+        symmetric=symmetric,
+        strategy="group",
+        group_size=32,
+    )
+    scheme = QuantizationScheme(targets=["Linear"], weights=args)
+
+    num_experts = 3
+    out_dim, in_dim = 8, 64
+    tensors = {}
+    groups = {}
+    expected_decompressed = {proj: [] for proj in PROJS}
+
+    for e in range(num_experts):
+        for proj in PROJS:
+            cur_out = in_dim if proj == "down_proj" else out_dim
+            cur_in = out_dim if proj == "down_proj" else in_dim
+            if proj == "down_proj":
+                # keep in_dim >= group_size (64 -> 64)
+                cur_out, cur_in = 16, 64
+            w = torch.randn(cur_out, cur_in)
+            grouped = w.reshape(cur_out, cur_in // 32, 32)
+            scale, zp = calculate_qparams(grouped.amin(-1), grouped.amax(-1), args)
+            raw_sd = {"weight": w, "weight_scale": scale}
+            if not symmetric:
+                raw_sd["weight_zero_point"] = zp
+            comp = PackedQuantizationCompressor.compress(raw_sd, scheme)
+            decomp_single = PackedQuantizationCompressor.decompress(comp, scheme)[
+                "weight"
+            ]
+            expected_decompressed[proj].append(decomp_single)
+            for k, v in comp.items():
+                full_name = f"mlp.experts.{e}.{proj}.{k}"
+                tensors[full_name] = v
+                groups.setdefault(f"mlp.experts.{proj}.{k}", []).append(full_name)
+
+    packer = MoEExpertPacker(r"\.experts\.\d+\.", groups, fuse_gate_up=fuse_gate_up)
+
+    # Validate meta-tensor path produces 1D (3,) meta weight_shape
+    meta_tensors = {
+        k: torch.empty(v.shape, dtype=v.dtype, device="meta")
+        for k, v in tensors.items()
+    }
+    meta_out = packer.validate(meta_tensors)
+    assert all(v.device.type == "meta" for v in meta_out.values())
+    if fuse_gate_up:
+        assert meta_out["mlp.experts.gate_up_proj.weight_shape"].shape == (3,)
+    else:
+        assert meta_out["mlp.experts.gate_proj.weight_shape"].shape == (3,)
+
+    # Full pack + decompress round-trip
+    packed_out = packer.process(tensors)
+    if fuse_gate_up:
+        assert packed_out["mlp.experts.gate_up_proj.weight_shape"].tolist() == [
+            num_experts,
+            2 * out_dim,
+            in_dim,
+        ]
+        gate_up_sd = {
+            k.rsplit(".", 1)[1]: v
+            for k, v in packed_out.items()
+            if k.startswith("mlp.experts.gate_up_proj.")
+        }
+        actual_gate_up = PackedQuantizationCompressor.decompress(gate_up_sd, scheme)[
+            "weight"
+        ]
+        expected_gate_up = torch.cat(
+            [
+                torch.stack(expected_decompressed["gate_proj"]),
+                torch.stack(expected_decompressed["up_proj"]),
+            ],
+            dim=1,
+        )
+        assert torch.equal(actual_gate_up, expected_gate_up)
+    else:
+        for proj in ("gate_proj", "up_proj"):
+            assert packed_out[f"mlp.experts.{proj}.weight_shape"].tolist() == [
+                num_experts,
+                out_dim,
+                in_dim,
+            ]
+            proj_sd = {
+                k.rsplit(".", 1)[1]: v
+                for k, v in packed_out.items()
+                if k.startswith(f"mlp.experts.{proj}.")
+            }
+            actual = PackedQuantizationCompressor.decompress(proj_sd, scheme)["weight"]
+            assert torch.equal(actual, torch.stack(expected_decompressed[proj]))
+
+    assert packed_out["mlp.experts.down_proj.weight_shape"].tolist() == [
+        num_experts,
+        16,
+        64,
+    ]
+    down_sd = {
+        k.rsplit(".", 1)[1]: v
+        for k, v in packed_out.items()
+        if k.startswith("mlp.experts.down_proj.")
+    }
+    actual_down = PackedQuantizationCompressor.decompress(down_sd, scheme)["weight"]
+    assert torch.equal(actual_down, torch.stack(expected_decompressed["down_proj"]))
+
+
+@pytest.mark.unit
+def test_pack_quantized_weight_shape_mismatch_raises():
+    groups = {
+        "mlp.experts.gate_proj.weight_shape": [
+            "mlp.experts.0.gate_proj.weight_shape",
+            "mlp.experts.1.gate_proj.weight_shape",
+        ],
+        "mlp.experts.up_proj.weight_shape": [
+            "mlp.experts.0.up_proj.weight_shape",
+            "mlp.experts.1.up_proj.weight_shape",
+        ],
+    }
+    packer = MoEExpertPacker(r"\.experts\.\d+\.", groups, fuse_gate_up=True)
+
+    # Disagreement across experts within the same projection
+    bad_experts = {
+        "mlp.experts.0.gate_proj.weight_shape": torch.tensor([8, 64]),
+        "mlp.experts.1.gate_proj.weight_shape": torch.tensor([16, 64]),
+        "mlp.experts.0.up_proj.weight_shape": torch.tensor([8, 64]),
+        "mlp.experts.1.up_proj.weight_shape": torch.tensor([8, 64]),
+    }
+    with pytest.raises(ValueError, match="weight_shape mismatch"):
+        packer.process(bad_experts)
+
+    # Disagreement on in_features across fused gate_proj and up_proj
+    bad_fused_in = {
+        "mlp.experts.0.gate_proj.weight_shape": torch.tensor([8, 64]),
+        "mlp.experts.1.gate_proj.weight_shape": torch.tensor([8, 64]),
+        "mlp.experts.0.up_proj.weight_shape": torch.tensor([8, 32]),
+        "mlp.experts.1.up_proj.weight_shape": torch.tensor([8, 32]),
+    }
+    with pytest.raises(ValueError, match="in_features"):
+        packer.process(bad_fused_in)
