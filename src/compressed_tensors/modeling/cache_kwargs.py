@@ -33,5 +33,19 @@ def get_kv_cache_kwarg_name(module: Module) -> str | None:
     :raises TypeError: if the forward signature is not introspectable
     :raises ValueError: if the forward signature is invalid
     """
+    return _get_kv_cache_arg(module)[0]
+
+
+def _get_kv_cache_arg(module: Module) -> tuple[str | None, int | None]:
+    """Return the preferred cache parameter and its position, if positional."""
     parameters = inspect.signature(module.forward).parameters
-    return next((name for name in KV_CACHE_KWARG_NAMES if name in parameters), None)
+    for name in KV_CACHE_KWARG_NAMES:
+        if name not in parameters:
+            continue
+        if parameters[name].kind in (
+            inspect.Parameter.POSITIONAL_ONLY,
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        ):
+            return name, tuple(parameters).index(name)
+        return name, None
+    return None, None

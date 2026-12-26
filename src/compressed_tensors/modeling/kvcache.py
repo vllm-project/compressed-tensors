@@ -2,10 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import inspect
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, Optional, Tuple
 from weakref import ReferenceType, ref
 
-from compressed_tensors.modeling.cache_kwargs import get_kv_cache_kwarg_name
+from compressed_tensors.modeling.cache_kwargs import _get_kv_cache_arg
 from compressed_tensors.quantization.lifecycle.forward import forward_quantize
 from compressed_tensors.utils import getattr_chain
 from compressed_tensors.utils.internal import InternalModule
@@ -107,27 +107,24 @@ class QuantizedKVCache(InternalModule):
 
 
 def _kv_cache_attention_hook(
-    module: Module, args: List[Any], kwargs: Dict[str, Any]
-) -> Tuple[List[Any], Dict[str, Any]]:
+    module: Module, args: Tuple[Any, ...], kwargs: Dict[str, Any]
+) -> Tuple[Tuple[Any, ...], Dict[str, Any]]:
     """
     Hook which should be called before each quantized attention forward pass.
-    This hook dynamically replaces the `past_key_values` kwarg to the attention
-    forward function.
+    Replace the cache argument in the position or keyword used by the caller.
 
     The original kvcache object is assigned to QuantizedKVCache().past_key_values
     as a weakref to maintain original cache functionality and compute savings
     """
-    # transformers>=5.24 renamed the attention cache kwarg to `cache`; older
-    # versions use `past_key_values` (transformers#39956) or `past_key_value`.
-    # Pick whichever the forward signature declares, preferring the newest
-    # name (see KV_CACHE_KWARG_NAMES).
-    _past_kv_name = get_kv_cache_kwarg_name(module) or "past_key_value"
-    past_key_values: Optional[Cache] = kwargs.get(_past_kv_name, None)
-
+    name, position = _get_kv_cache_arg(module)
     cache: QuantizedKVCache = getattr(module, KV_CACHE_ATTR)
-    cache.add_past_key_values(past_key_values)
-    kwargs[_past_kv_name] = cache
+    if position is not None and position < len(args):
+        cache.add_past_key_values(args[position])
+        return (*args[:position], cache, *args[position + 1 :]), kwargs
 
+    name = name or "past_key_value"
+    cache.add_past_key_values(kwargs.get(name))
+    kwargs[name] = cache
     return args, kwargs
 
 
