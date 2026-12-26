@@ -185,7 +185,7 @@ def test_compress_decompress_match(num_bits):
     "strategy",
     {QuantizationStrategy.GROUP, QuantizationStrategy.CHANNEL},
 )
-def test_asymmetric_packed_support(strategy):
+def test_asymmetric_packed_support(strategy, tmp_path):
     shape = (1024, 1024)
     group_size = None
     if strategy == QuantizationStrategy.GROUP:
@@ -200,7 +200,7 @@ def test_asymmetric_packed_support(strategy):
     module_sd = {
         "weight": torch.rand(shape),
         "weight_scale": torch.rand(expected_shape).to(torch.float32),
-        "weight_zero_point": torch.rand(expected_shape).to(torch.int8),
+        "weight_zero_point": torch.randint(-8, 8, expected_shape, dtype=torch.int8),
     }
 
     scheme = QuantizationScheme(
@@ -230,6 +230,13 @@ def test_asymmetric_packed_support(strategy):
     assert compressed["weight_zero_point"].shape == (
         packed_size_zp,
         shape[-1] // zp_factor,
+    )
+
+    decompressed = PackedQuantizationCompressor.decompress(compressed, scheme=scheme)
+    path = tmp_path / "decompressed.safetensors"
+    save_file(decompressed, path)
+    torch.testing.assert_close(
+        load_file(path)["weight_zero_point"], module_sd["weight_zero_point"]
     )
 
 

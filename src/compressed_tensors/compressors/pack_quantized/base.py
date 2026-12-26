@@ -173,9 +173,10 @@ class PackedQuantizationCompressor(BaseCompressor):
         if not weights.symmetric and weights.strategy in PACK_ZP_STRATS:
             assert zero_point is not None, "Asymmetric quant requires zero-point values"
             original_zp_shape = (*original_shape[:-1], scale.shape[-1])
+            # Unpacking dim 0 can leave a transposed view that safetensors rejects.
             zero_point = unpack_from_int32(
                 zero_point, weights.num_bits, original_zp_shape, packed_dim=0
-            )
+            ).contiguous()
             state_dict["weight_zero_point"] = zero_point
 
         unpacked = unpack_from_int32(packed, weights.num_bits, original_shape)
