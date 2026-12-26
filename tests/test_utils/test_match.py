@@ -363,6 +363,18 @@ class TestMatchNamedModules:
 class TestMatchNamedParameters:
     """Test cases for match_named_parameters function"""
 
+    def test_root_parameter_names(self):
+        model = nn.Linear(10, 20)
+        matches = list(match_named_parameters(model, ["weight"]))
+        assert len(matches) == 1
+        name, parent, param = matches[0]
+        assert name == "weight"
+        assert parent is model
+        assert param is model.weight
+
+        matches = match_named_parameters(model, ["re:.*"], ignore=["bias"])
+        assert [name for name, _, _ in matches] == ["weight"]
+
     def test_parameter_match(self):
         """Test matching parameters by name"""
         model = DummyModel()

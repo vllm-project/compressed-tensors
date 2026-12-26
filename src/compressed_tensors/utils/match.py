@@ -98,7 +98,7 @@ def match_named_parameters(
             continue
 
         for param_name, param in module.named_parameters(recurse=False):
-            param_fqn = f"{module_name}.{param_name}"
+            param_fqn = f"{module_name}.{param_name}" if module_name else param_name
             for target in targets:
                 if match_name(param_fqn, target, fused):
                     unmatched_targets -= {target}
