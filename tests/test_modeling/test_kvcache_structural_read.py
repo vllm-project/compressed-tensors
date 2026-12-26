@@ -7,6 +7,7 @@ from compressed_tensors.modeling.kvcache import (
     QuantizedKVCache,
     _kv_cache_attention_hook,
     initialize_hooked_kv_cache,
+    register_key_hook,
 )
 from transformers import DynamicCache, PretrainedConfig
 
@@ -70,9 +71,33 @@ def test_hook_replaces_cache_kwarg():
     initialize_hooked_kv_cache(parent, parent.attn)
     sentinel = _Cache()
 
-    _args, kwargs = _kv_cache_attention_hook(parent.attn, [], {"cache": sentinel})
+    _args, kwargs = _kv_cache_attention_hook(parent.attn, (), {"cache": sentinel})
     assert kwargs["cache"] is parent.attn.kv_cache
     assert parent.attn.kv_cache.past_key_values() is sentinel
+
+
+@pytest.mark.parametrize("use_cache", [False, True])
+def test_hook_replaces_positional_cache(use_cache):
+    class Attn(torch.nn.Module):
+        def forward(self, key, value, past_key_values=None):
+            return past_key_values.update(key, value, 0)
+
+    parent = torch.nn.Module()
+    parent.config = PretrainedConfig()
+    parent.attn = Attn()
+    initialize_hooked_kv_cache(parent, parent.attn)
+    register_key_hook(parent.attn, lambda _, key: key + 1)
+
+    real = DynamicCache() if use_cache else None
+    key = torch.ones(1, 1, 2, 4)
+    value = torch.zeros_like(key)
+    keys, values = parent.attn(key, value, real)
+
+    assert torch.equal(keys, key + 1)
+    assert torch.equal(values, value)
+    if use_cache:
+        assert torch.equal(real.layers[0].keys, keys)
+        assert torch.equal(real.layers[0].values, values)
 
 
 def test_missing_attribute_raises_when_no_cache_attached():
