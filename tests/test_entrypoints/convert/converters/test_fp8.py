@@ -11,6 +11,7 @@ from compressed_tensors.entrypoints.convert.converters.fp8_helpers import (
     encode_fp8_scale,
 )
 from compressed_tensors.quantization import QuantizationStrategy
+from compressed_tensors.utils.match import match_name
 from safetensors.torch import save_file
 
 
@@ -87,7 +88,39 @@ def test_fp8_converter_from_pretrained_cascades_to_text_config(tmp_path, fp8_con
     # scale grid ([2, 2] over a [256, 256] weight -> (128, 128)), the same
     # derivation transformers' dequantizer performs
     assert converter.weight_block_size == (128, 128)
-    assert "re:.*vision_tower.*" in converter.ignore
+    assert r"re:.*vision_tower(\.|$)" in converter.ignore
+
+
+@pytest.mark.unit
+def test_fp8_converter_ignore_stops_at_module_boundary(tmp_path, fp8_config):
+    # Qwen3.6-27B-FP8 lists "mlp.gate" for every layer although its mlps are
+    # dense, so the entry must not also cover the quantized "mlp.gate_proj"
+    prefix = "model.layers.0.mlp"
+    fp8_config["quantization_config"]["modules_to_not_convert"] = [
+        f"{prefix}.gate",
+        "visual",
+    ]
+    tensors = {
+        f"{prefix}.gate_proj.weight": torch.zeros(128, 128, dtype=torch.float8_e4m3fn),
+        f"{prefix}.gate_proj.weight_scale_inv": torch.ones(2, 2, dtype=torch.float32),
+        f"{prefix}.gate.weight": torch.zeros(4, 4, dtype=torch.bfloat16),
+        "model.visual.blocks.0.weight": torch.zeros(4, 4, dtype=torch.bfloat16),
+    }
+    _write_checkpoint(tmp_path, fp8_config, tensors)
+
+    converter = FP8Converter.from_pretrained(str(tmp_path))
+
+    converted = converter.validate(dict(tensors))
+    assert f"{prefix}.gate_proj.weight_scale" in converted
+    assert f"{prefix}.gate_proj.weight_scale_inv" not in converted
+
+    ignore = converter.update_config(None).ignore
+    for name, ignored in {
+        f"{prefix}.gate_proj": False,
+        f"{prefix}.gate": True,
+        "model.visual.blocks.0": True,
+    }.items():
+        assert any(match_name(name, pattern) for pattern in ignore) == ignored
 
 
 @pytest.mark.unit
