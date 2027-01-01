@@ -478,8 +478,10 @@ def get_head_dim(config: PretrainedConfig) -> int:
     :param config: model config
     :return: head_dim of model
     """
-    if hasattr(config, "head_dim"):
-        return config.head_dim
+    # some configs, such as Mixtral, define `head_dim` but leave it as None
+    head_dim = getattr(config, "head_dim", None)
+    if head_dim is not None:
+        return head_dim
 
     elif hasattr(config, "hidden_size") and hasattr(config, "num_attention_heads"):
         return config.hidden_size // config.num_attention_heads
