@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 from compressed_tensors import (
     ParameterizedDefaultDict,
+    get_head_dim,
     get_nested_value,
     patch_attr,
     patch_attrs,
@@ -60,6 +61,18 @@ def test_parameterized_default_dict():
     sum_dict = ParameterizedDefaultDict(sum_vals)
     assert sum_dict[0, 1] == 1
     assert sum_dict[5, 7] == 12
+
+
+@pytest.mark.parametrize(
+    "config,expected",
+    [
+        (SimpleNamespace(hidden_size=64, num_attention_heads=8, head_dim=16), 16),
+        (SimpleNamespace(hidden_size=64, num_attention_heads=8), 8),
+        (SimpleNamespace(hidden_size=64, num_attention_heads=8, head_dim=None), 8),
+    ],
+)
+def test_get_head_dim(config, expected):
+    assert get_head_dim(config) == expected
 
 
 @pytest.mark.parametrize(

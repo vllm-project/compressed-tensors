@@ -13,8 +13,10 @@ from compressed_tensors.transform import (
     TransformScheme,
     apply_transform_config,
 )
+from compressed_tensors.utils import get_head_dim
 from tests.test_transform.conftest import MockAttention, MockAttentionModel
 from tests.testing_utils import requires_gpu
+from transformers import AutoConfig, AutoModelForCausalLM
 
 
 @pytest.mark.parametrize("type", ("hadamard", "random-hadamard", "random-matrix"))
@@ -445,3 +447,36 @@ def test_random_matrix_device_handling(cuda_default):
     # Verify that transforms were created on CUDA
     assert input_tfm.weight.device.type == "cuda"
     torch.set_default_device(cur_default)
+
+
+def test_correctness_head_rotation_without_config_head_dim():
+    # Mixtral configs define `head_dim` as None
+    config = AutoConfig.for_model(
+        "mixtral",
+        hidden_size=64,
+        intermediate_size=64,
+        num_hidden_layers=1,
+        num_attention_heads=8,
+        num_key_value_heads=2,
+        vocab_size=128,
+    )
+    assert config.head_dim is None
+    model = AutoModelForCausalLM.from_config(config)
+    input_ids = torch.arange(12).unsqueeze(0)
+
+    # SpinQuant R2: rotate the values of each head, undo the rotation in o_proj
+    scheme = TransformScheme(
+        type="hadamard",
+        head_dim=get_head_dim(config),
+        apply=[
+            TransformArgs(targets=["re:.*v_proj$"], location="weight_output"),
+            TransformArgs(
+                targets=["re:.*o_proj$"], location="weight_input", inverse=True
+            ),
+        ],
+    )
+    with torch.no_grad():
+        true_output = model(input_ids).logits
+        apply_transform_config(model, TransformConfig(config_groups={"R2": scheme}))
+        output = model(input_ids).logits
+    assert torch.allclose(true_output, output, atol=1e-5, rtol=0.0)
