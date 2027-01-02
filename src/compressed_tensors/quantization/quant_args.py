@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import math
 from enum import Enum
 from typing import Any
 
@@ -521,6 +522,26 @@ def _clamp_to_range(
     return torch.clamp(tensor, low, high)
 
 
+def _float_dtype_represents_int_bounds(dtype: torch.dtype, low: int, high: int) -> bool:
+    finfo = torch.finfo(dtype)
+    if low < finfo.min or high > finfo.max:
+        return False
+    # For binary floats with eps = 2**(-(p - 1)), every integer in
+    # [-2**p, 2**p] is exactly representable.
+    exact_int_limit = int(2.0 / finfo.eps)
+    return abs(low) <= exact_int_limit and abs(high) <= exact_int_limit
+
+
+def _clamp_float_dtype_for_int_bounds(
+    src_dtype: torch.dtype, low: int, high: int
+) -> torch.dtype:
+    if _float_dtype_represents_int_bounds(src_dtype, low, high):
+        return src_dtype
+    if _float_dtype_represents_int_bounds(torch.float32, low, high):
+        return torch.float32
+    return torch.float64
+
+
 def round_to_quantized_type_dtype(
     tensor: torch.Tensor,
     dtype: torch.dtype,
@@ -539,11 +560,30 @@ def round_to_quantized_type_dtype(
     original_dtype = tensor.dtype
     if torch.is_floating_point(torch.tensor([], dtype=dtype)):
         finfo = torch.finfo(dtype)
-        clamped = _clamp_to_range(tensor, finfo.min, finfo.max)
+        work = tensor
+        if torch.is_floating_point(work):
+            src_finfo = torch.finfo(work.dtype)
+            if src_finfo.eps > finfo.eps and (
+                finfo.min > src_finfo.min or finfo.max < src_finfo.max
+            ):
+                # Target bounds have higher precision than work.dtype (e.g.
+                # clamping bfloat16 to float16 max 65504 rounds up to 65536).
+                work = work.to(torch.float32)
+        clamped = _clamp_to_range(work, finfo.min, finfo.max)
         rounded = clamped.to(dtype)
     else:
         iinfo = torch.iinfo(dtype)
-        clamped = _clamp_to_range(tensor, iinfo.min, iinfo.max)
+        low, high = iinfo.min, iinfo.max
+        work = tensor
+        if torch.is_floating_point(work):
+            work_dtype = _clamp_float_dtype_for_int_bounds(work.dtype, low, high)
+            if work_dtype != work.dtype:
+                work = work.to(work_dtype)
+            # float64(2**63 - 1) rounds up to 2**63; step down by 1 ULP so the
+            # clamped value stays within [iinfo.min, iinfo.max].
+            if work.dtype == torch.float64 and int(float(high)) > high:
+                high = math.nextafter(float(high), 0.0)
+        clamped = _clamp_to_range(work, low, high)
         rounded = torch.round(clamped).to(dtype)
 
     if cast_to_original_dtype:

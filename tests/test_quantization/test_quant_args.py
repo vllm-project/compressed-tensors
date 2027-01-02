@@ -297,3 +297,79 @@ def test_calculate_qparams_bfloat16_with_float32_scale_dtype():
     expected = (torch.tensor([[2.0], [4.0]]) / 127.5).to(torch.bfloat16)
     assert torch.equal(scales, expected)
     assert torch.equal(zero_points, torch.zeros_like(zero_points, dtype=torch.int8))
+
+
+@pytest.mark.parametrize(
+    "src_dtype,dst_dtype,val,expected",
+    [
+        (torch.bfloat16, torch.int16, 32767.0, 32767),
+        (torch.float16, torch.int16, 40000.0, 32767),
+        (torch.float32, torch.int32, 1e10, 2147483647),
+        (torch.bfloat16, torch.int32, 1e10, 2147483647),
+        (torch.float16, torch.int32, float("inf"), 2147483647),
+        (torch.float16, torch.int32, -float("inf"), -2147483648),
+        (torch.float64, torch.int64, 1e20, 9223372036854774784),
+    ],
+)
+def test_round_to_quantized_type_dtype_integer_bounds_no_wraparound(
+    src_dtype, dst_dtype, val, expected
+):
+    tensor = torch.tensor([val], dtype=src_dtype)
+    out = round_to_quantized_type_dtype(
+        tensor, dtype=dst_dtype, cast_to_original_dtype=False
+    )
+    assert out.dtype == dst_dtype
+    assert out.item() == expected
+
+    out_orig = round_to_quantized_type_dtype(
+        tensor, dtype=dst_dtype, cast_to_original_dtype=True
+    )
+    assert out_orig.dtype == src_dtype
+    assert (out_orig.item() > 0) == (expected > 0)
+
+    meta_out = round_to_quantized_type_dtype(
+        torch.empty((2,), dtype=src_dtype, device="meta"),
+        dtype=dst_dtype,
+        cast_to_original_dtype=False,
+    )
+    assert meta_out.device.type == "meta"
+    assert meta_out.dtype == dst_dtype
+    assert meta_out.shape == (2,)
+
+
+def test_round_to_quantized_type_dtype_bfloat16_to_float16_no_overflow():
+    tensor = torch.tensor([-70000.0, 1.5, 70000.0], dtype=torch.bfloat16)
+    fp16 = torch.finfo(torch.float16)
+
+    out = round_to_quantized_type_dtype(
+        tensor, dtype=torch.float16, cast_to_original_dtype=False
+    )
+    assert out.dtype == torch.float16
+    assert torch.equal(
+        out, torch.tensor([fp16.min, 1.5, fp16.max], dtype=torch.float16)
+    )
+
+    out_orig = round_to_quantized_type_dtype(
+        tensor, dtype=torch.float16, cast_to_original_dtype=True
+    )
+    assert out_orig.dtype == torch.bfloat16
+    assert torch.isfinite(out_orig).all()
+
+
+@pytest.mark.parametrize(
+    "num_bits,src_dtype,expected_zp,expected_zp_dtype",
+    [
+        (16, torch.bfloat16, 32767, torch.int16),
+        (32, torch.float32, 2147483647, torch.int32),
+    ],
+)
+def test_calculate_qparams_asymmetric_no_zp_wraparound(
+    num_bits, src_dtype, expected_zp, expected_zp_dtype
+):
+    args = QuantizationArgs(num_bits=num_bits, symmetric=False, strategy="channel")
+    min_vals = torch.tensor([[-1.0], [-2.0]], dtype=src_dtype)
+    max_vals = torch.tensor([[0.0], [2.0]], dtype=src_dtype)
+    _, zero_points = calculate_qparams(min_vals, max_vals, args)
+    assert zero_points.dtype == expected_zp_dtype
+    assert zero_points[0].item() == expected_zp
+    assert zero_points[1].item() == 0
